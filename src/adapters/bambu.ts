@@ -680,6 +680,10 @@ export class BambuAdapter implements Adapter {
       // Mapping is job state: a print without its own mapping (external spool!) must not
       // inherit the previous print's mapping, or its usage is booked to that AMS slot.
       if (!Array.isArray(p.mapping)) delete this.state.mapping;
+      // The plate is job state as well: a cached gcode_file of the previous job would
+      // pick its plate (and its weights) for this one.
+      if (typeof p.gcode_file !== 'string') delete this.state.gcode_file;
+      this.plateIndex = undefined;
       this.stopRequested = false;
       this.requestPushall(); // full state at print start (mapping, AMS)
     }
