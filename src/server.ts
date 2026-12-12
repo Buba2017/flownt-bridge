@@ -23,19 +23,37 @@ import {
   isSameOriginRequest, newSecret, normalizeOrigin, originPolicy, safeEqual,
 } from './http-auth.js';
 import { createLogger } from './logger.js';
-import { buildDiagnosticsZip, healthReport } from './diagnostics.js';
+import { buildDiagnosticsZip, healthReport, setBindFallback } from './diagnostics.js';
 
 const log = createLogger('server');
 const PORT = Number(process.env.FLOWNT_BRIDGE_PORT) || 7432;
 
+const LOOPBACK_HOSTS: readonly string[] = ['127.0.0.1', '::1'];
+
+export interface BindPlan {
+  hosts: string[];
+  /** FLOWNT_BRIDGE_HOST asked for network exposure without an admin password: bound to loopback instead. */
+  fallback: boolean;
+  /** The host that was ignored (only with `fallback`). */
+  ignoredHost?: string;
+}
+
 /**
  * Bind address from FLOWNT_BRIDGE_HOST. Unset = loopback only (127.0.0.1 and ::1), so
  * only this computer can reach the UI and API. LAN exposure (e.g. a Raspberry Pi
- * reached from other devices) must be enabled explicitly, e.g. FLOWNT_BRIDGE_HOST=0.0.0.0.
+ * reached from other devices) must be enabled explicitly, e.g. FLOWNT_BRIDGE_HOST=0.0.0.0,
+ * and only together with FLOWNT_BRIDGE_ADMIN_PASSWORD: without a password the setup UI
+ * (access codes, tokens, printer commands) would be open to everyone on the network, so
+ * the bridge falls back to loopback and keeps the printers running instead of either
+ * exposing the UI or refusing to start.
  */
-export function resolveBindHosts(env: NodeJS.ProcessEnv = process.env): string[] {
+export function resolveBind(env: NodeJS.ProcessEnv = process.env): BindPlan {
   const host = env.FLOWNT_BRIDGE_HOST?.trim();
-  return host ? [host] : ['127.0.0.1', '::1'];
+  if (!host) return { hosts: [...LOOPBACK_HOSTS], fallback: false };
+  if (!isLoopbackBind(host) && !env.FLOWNT_BRIDGE_ADMIN_PASSWORD?.trim()) {
+    return { hosts: [...LOOPBACK_HOSTS], fallback: true, ignoredHost: host };
+  }
+  return { hosts: [host], fallback: false };
 }
 
 // Per-process state the HTML shell needs: the CSRF token injected into every form and
@@ -1088,6 +1106,8 @@ export interface AppOptions {
   /** Setup-UI password (FLOWNT_BRIDGE_ADMIN_PASSWORD); unset = no login. */
   adminPassword?: string;
   port?: number;
+  /** FLOWNT_BRIDGE_HOST was ignored for lack of a password (shown in /healthz as bind_fallback). */
+  bindFallback?: boolean;
   /** Override for tests; defaults to the camera relay used in production. */
   cameraRelay?: CameraRelay;
 }
@@ -1115,6 +1135,7 @@ export function createApp(callbacks: ServerCallbacks, options: AppOptions = {}) 
     options.adminPassword || undefined, options.port ?? PORT, undefined, t => !!printerByToken(t),
   );
   adminEnabled = admin.enabled;
+  setBindFallback(!!options.bindFallback);
   csrfToken = newSecret();
   const isAllowedOrigin = originPolicy(() => loadMultiConfig().allowedOrigins ?? []);
   const isAllowedHost = hostPolicy();
@@ -1604,16 +1625,20 @@ export function createApp(callbacks: ServerCallbacks, options: AppOptions = {}) 
 }
 
 export function startServer(callbacks: ServerCallbacks): void {
-  const hosts = resolveBindHosts();
-  const adminPassword = process.env.FLOWNT_BRIDGE_ADMIN_PASSWORD || undefined;
-  const { app, cameraRelay } = createApp(callbacks, { adminPassword, port: PORT });
+  const bind = resolveBind();
+  const { hosts } = bind;
+  const adminPassword = process.env.FLOWNT_BRIDGE_ADMIN_PASSWORD?.trim() || undefined;
+  const { app, cameraRelay } = createApp(callbacks, { adminPassword, port: PORT, bindFallback: bind.fallback });
 
+  if (bind.fallback) {
+    log.error(`FLOWNT_BRIDGE_HOST=${bind.ignoredHost} ignoriert: kein FLOWNT_BRIDGE_ADMIN_PASSWORD gesetzt. `
+      + 'Die Oberfläche ist nur auf diesem Rechner erreichbar (127.0.0.1); die Drucker laufen weiter. '
+      + 'Für den Zugriff aus dem Netzwerk FLOWNT_BRIDGE_ADMIN_PASSWORD setzen und die Bridge neu starten, '
+      + 'oder per SSH-Tunnel auf localhost:' + PORT + ' zugreifen.');
+  }
   const exposed = hosts.filter(h => !isLoopbackBind(h));
   if (exposed.length) {
-    log.warn(`Web UI and API are reachable from the network (FLOWNT_BRIDGE_HOST=${exposed.join(',')}). `
-      + (adminPassword
-        ? 'The setup UI requires the admin password.'
-        : 'The setup UI has NO password — set FLOWNT_BRIDGE_ADMIN_PASSWORD, or bind to 127.0.0.1 and use an SSH tunnel.'));
+    log.warn(`Web UI and API are reachable from the network (FLOWNT_BRIDGE_HOST=${exposed.join(',')}). The setup UI requires the admin password.`);
   }
 
   const servers = hosts.map((host, i) => {
@@ -1623,7 +1648,7 @@ export function startServer(callbacks: ServerCallbacks): void {
     });
     server.on('error', (e: NodeJS.ErrnoException) => {
       // The extra IPv6 loopback listener is optional (IPv6 may be disabled).
-      if (i > 0 && !process.env.FLOWNT_BRIDGE_HOST) {
+      if (i > 0 && hosts.length === LOOPBACK_HOSTS.length) {
         log.debug(`Optional listener on ${host} not available: ${e.code ?? e.message}`);
         return;
       }

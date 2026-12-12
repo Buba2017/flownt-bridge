@@ -13,6 +13,9 @@ import type { PrinterBridgeState } from './server.js';
 // may contain tokens, access codes or passwords.
 
 const startedAt = new Date();
+// FLOWNT_BRIDGE_HOST ignored because no admin password was set (see server.ts resolveBind).
+let bindFallback = false;
+export function setBindFallback(value: boolean): void { bindFallback = value; }
 const ageS = (d: Date | null | undefined) => (d ? Math.max(0, Math.round((Date.now() - d.getTime()) / 1000)) : null);
 
 export interface PrinterHealth {
@@ -63,6 +66,8 @@ export async function healthReport(states: Map<string, PrinterBridgeState>) {
     node_version: process.version,
     uptime_s: Math.round(process.uptime()),
     started_at: startedAt.toISOString(),
+    /** True when FLOWNT_BRIDGE_HOST was ignored (no FLOWNT_BRIDGE_ADMIN_PASSWORD): UI only on this computer. */
+    bind_fallback: bindFallback,
     link: link
       ? {
           paired: true,

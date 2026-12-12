@@ -34,7 +34,7 @@ writeFileSync(join(home, '.flownt-bridge', 'config.json'), JSON.stringify({
   ],
 }));
 
-const { createApp, printerStates } = await import('../src/server.js');
+const { createApp, printerStates, resolveBind } = await import('../src/server.js');
 const { loadMultiConfig, saveMultiConfig } = await import('../src/config.js');
 
 const sent: Array<{ printer: string; cmd: unknown }> = [];
@@ -277,4 +277,30 @@ test('/diagnostics.zip is redacted and refuses cross-site requests', async () =>
   assert.equal(cfg.printers[0].adapterSerial, '00M000');
   assert.deepEqual(cfg.printers[0].bambuCloudToken, { accessToken: '[redacted]', expiresAt: 1 });
   assert.match(strFromU8(files['recent.log']), /leaky line token=\[redacted\]/);
+});
+
+test('network bind without an admin password falls back to loopback and says so in /healthz', async () => {
+  assert.deepEqual(resolveBind({}), { hosts: ['127.0.0.1', '::1'], fallback: false });
+  assert.deepEqual(resolveBind({ FLOWNT_BRIDGE_HOST: '0.0.0.0', FLOWNT_BRIDGE_ADMIN_PASSWORD: 'hunter2-long' }), { hosts: ['0.0.0.0'], fallback: false });
+  // A loopback bind never needs a password.
+  assert.deepEqual(resolveBind({ FLOWNT_BRIDGE_HOST: '127.0.0.1' }), { hosts: ['127.0.0.1'], fallback: false });
+  // Exposure without a password: printers keep running, the UI stays on this computer.
+  assert.deepEqual(resolveBind({ FLOWNT_BRIDGE_HOST: '0.0.0.0' }), { hosts: ['127.0.0.1', '::1'], fallback: true, ignoredHost: '0.0.0.0' });
+  assert.equal(resolveBind({ FLOWNT_BRIDGE_HOST: '::', FLOWNT_BRIDGE_ADMIN_PASSWORD: '   ' }).fallback, true, 'a blank password is no password');
+
+  const { server: s2, base: b2 } = await listen(createApp(callbacks, { bindFallback: true }).app);
+  try {
+    const body = await (await fetch(`${b2}/healthz`)).json() as { bind_fallback: boolean };
+    assert.equal(body.bind_fallback, true);
+  } finally {
+    await close(s2);
+  }
+  // createApp resets the flag: the main server reports a normal bind.
+  const { server: s3, base: b3 } = await listen(createApp(callbacks).app);
+  try {
+    const body = await (await fetch(`${b3}/healthz`)).json() as { bind_fallback: boolean };
+    assert.equal(body.bind_fallback, false);
+  } finally {
+    await close(s3);
+  }
 });
