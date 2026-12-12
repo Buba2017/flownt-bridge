@@ -165,3 +165,13 @@ test('restart while the printer already shows FAILED reports that job as failed'
   assert.equal(b.failure_reason, '0500_4004');
   assert.equal(be.delivered('job_complete').length, 0);
 });
+
+test('an adapter fault (refused access code) is shown as the printer error in the UI language', async () => {
+  const fault = { kind: 'auth' as const, message: { de: 'Access Code falsch', en: 'Wrong access code' } };
+  const de = await runSteps([() => ({ status: 'offline' as const })], { dir: tempDir(), backend: new FakeBackend(), clock: new Clock(), adapter: { getFault: () => fault } });
+  assert.equal(de.error, 'Access Code falsch');
+  const en = await runSteps([() => ({ status: 'offline' as const })], { dir: tempDir(), backend: new FakeBackend(), clock: new Clock(), adapter: { getFault: () => fault }, language: 'en' });
+  assert.equal(en.error, 'Wrong access code');
+  const none = await runSteps([() => printing()], { dir: tempDir(), backend: new FakeBackend(), clock: new Clock(), adapter: { getFault: () => null } });
+  assert.equal(none.error, null);
+});

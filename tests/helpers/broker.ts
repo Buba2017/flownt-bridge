@@ -9,6 +9,8 @@ export interface TestBroker {
   requests: any[];
   /** Number of MQTT client sessions opened so far. */
   connects(): number;
+  /** CONNECT packets checked against `accept` (with and without success). */
+  authAttempts(): number;
   publishReport(serial: string, payload: unknown): Promise<void>;
   /** Drops all client connections (simulates a WiFi drop / printer reboot). */
   dropClients(): void;
@@ -16,8 +18,24 @@ export interface TestBroker {
   close(): Promise<void>;
 }
 
-export async function startBroker(): Promise<TestBroker> {
+export interface BrokerOptions {
+  /** Credential check; a refusal answers connack rc 5 ("Not authorized") like a printer
+   *  with another access code. Default: everything is accepted. */
+  accept?: (username: string, password: string) => boolean;
+}
+
+export async function startBroker(opts: BrokerOptions = {}): Promise<TestBroker> {
   const broker = await Aedes.createBroker();
+  let authAttempts = 0;
+  if (opts.accept) {
+    const accept = opts.accept;
+    broker.authenticate = (_client, username, password, done) => {
+      authAttempts++;
+      if (accept(username ?? '', password?.toString() ?? '')) return done(null, true);
+      const err = Object.assign(new Error('Not authorized'), { returnCode: 5 as const });
+      done(err, false);
+    };
+  }
   const server = net.createServer(broker.handle);
   const sockets = new Set<net.Socket>();
   server.on('connection', s => { sockets.add(s); s.on('close', () => sockets.delete(s)); });
@@ -34,6 +52,7 @@ export async function startBroker(): Promise<TestBroker> {
     url: `mqtt://127.0.0.1:${port}`,
     requests,
     connects: () => connects,
+    authAttempts: () => authAttempts,
     publishReport: (serial, payload) => new Promise<void>((resolve, reject) => {
       broker.publish({
         cmd: 'publish', topic: `device/${serial}/report`, qos: 0, dup: false, retain: false,

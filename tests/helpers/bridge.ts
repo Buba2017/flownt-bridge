@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Adapter, PrinterSnapshot } from '../../src/adapters/types.js';
 import { runBridge, type BridgeDeps } from '../../src/bridge.js';
-import type { PrinterConfig } from '../../src/config.js';
+import type { BridgeLang, PrinterConfig } from '../../src/config.js';
 import type { IngestBody } from '../../src/contract.js';
 import { JobSessionStore } from '../../src/job-session.js';
 import { Outbox, SendResult } from '../../src/outbox.js';
@@ -45,10 +45,12 @@ export class Clock {
  */
 export async function runSteps(
   steps: Array<() => PrinterSnapshot | Promise<PrinterSnapshot>>,
-  opts: { dir: string; backend: FakeBackend; clock: Clock; printerId?: string; outbox?: Outbox; cloudSource?: BridgeDeps['cloudSource']; flushWaitMs?: number },
-): Promise<void> {
+  opts: { dir: string; backend: FakeBackend; clock: Clock; printerId?: string; outbox?: Outbox; cloudSource?: BridgeDeps['cloudSource']; flushWaitMs?: number;
+    /** Extra adapter methods (refetchJobWeights, getFault, …). */
+    adapter?: Partial<Adapter>; language?: BridgeLang },
+): Promise<PrinterBridgeState> {
   let i = 0;
-  const adapter: Adapter = { getSnapshot: async () => steps[Math.min(i++, steps.length - 1)]() };
+  const adapter: Adapter = { ...opts.adapter, getSnapshot: async () => steps[Math.min(i++, steps.length - 1)]() };
   const state: PrinterBridgeState = { snapshot: null, lastPushAt: null, running: true, error: null, adapter } as PrinterBridgeState;
   const outbox = opts.outbox ?? new Outbox(join(opts.dir, 'outbox.json'), opts.backend.send, opts.clock.now);
   await runBridge(adapter, cfg(opts.printerId), state, () => i >= steps.length, {
@@ -56,5 +58,7 @@ export async function runSteps(
     now: opts.clock.now, sleep: opts.clock.sleep, currentConfig: () => cfg(opts.printerId),
     ...(opts.cloudSource ? { cloudSource: opts.cloudSource } : {}),
     ...(opts.flushWaitMs !== undefined ? { flushWaitMs: opts.flushWaitMs } : {}),
+    language: () => opts.language ?? 'de',
   });
+  return state;
 }

@@ -1,5 +1,5 @@
 import mqtt from 'mqtt';
-import { Adapter, AmsHumidityUnit, AmsSlot, AmsUnitInfo, FilamentWeight, HmsAlert, JobFile, JobFileResult, JobIds, JobResult, JobState, PrinterCommand, PrinterSnapshot, PrinterStatus } from './types.js';
+import { Adapter, AdapterFault, AmsHumidityUnit, AmsSlot, AmsUnitInfo, FilamentWeight, HmsAlert, JobFile, JobFileResult, JobIds, JobResult, JobState, PrinterCommand, PrinterSnapshot, PrinterStatus } from './types.js';
 import { extractPlatePreview, parseFileBuffer, parseSlicePrediction } from './bambu-file-parser.js';
 import { DirEntry, FtpsError, FtpsOptions, FtpsSession, ftpsPausedUntil, withFtps } from './ftps.js';
 import { addEvent } from '../events.js';
@@ -354,6 +354,16 @@ export const BAMBU_TIMINGS = {
 };
 export type BambuTimings = typeof BAMBU_TIMINGS;
 
+/** The printer refused the access code (MQTT connack rc 4/5, MQTT 5: 134/135). */
+export const AUTH_FAULT: AdapterFault = {
+  kind: 'auth',
+  message: {
+    de: 'Access Code falsch (Drucker-Display → Einstellungen → Netzwerk)',
+    en: 'Wrong access code (printer display → Settings → Network)',
+  },
+};
+const AUTH_REFUSED_CODES = new Set([4, 5, 134, 135]);
+
 /** Test hooks; production code passes none. */
 export interface BambuAdapterOptions {
   /** false = do not connect (feed frames via handleMessage). */
@@ -412,6 +422,10 @@ export class BambuAdapter implements Adapter {
   private plateIndex: number | undefined; // from gcode_file ".../plate_<n>.gcode"
   private lastHumSig = ''; // fuer ein Log nur bei Aenderung der AMS-Feuchte
   private disposed = false;
+  // Set once the printer refuses the access code; cleared by the next successful connect.
+  private fault: AdapterFault | null = null;
+
+  getFault(): AdapterFault | null { return this.fault; }
 
   constructor(ip: string, serial: string, accessCode: string, printerId = '', opts: BambuAdapterOptions = {}) {
     this.ip = ip.replace(/^https?:\/\//, '');
@@ -528,6 +542,7 @@ export class BambuAdapter implements Adapter {
 
     client.on('connect', () => {
       this.connected = true;
+      this.fault = null;
       this.reconnectDelayMs = this.t.reconnectMinMs;
       this.connectedAt = this.lastMessageAt = Date.now();
       this.gotDataSinceConnect = false;
@@ -551,6 +566,18 @@ export class BambuAdapter implements Adapter {
 
     client.on('error', err => {
       this.markOffline();
+      if (AUTH_REFUSED_CODES.has((err as { code?: number }).code ?? -1)) {
+        // Wrong access code: the printer refuses the session. Retrying faster cannot
+        // help, so the backoff goes to its maximum at once, and the problem is reported
+        // once (not per attempt — the event ring used to fill up with "MQTT-Fehler").
+        this.reconnectDelayMs = this.t.reconnectMaxMs;
+        if (!this.fault) {
+          this.fault = AUTH_FAULT;
+          console.error(`[bambu] ${this.ip}: access code refused (${err.message}) — check it on the printer display (Settings → Network)`);
+          addEvent(this.printerId, 'warn', AUTH_FAULT.message.de);
+        }
+        return;
+      }
       console.error('[bambu] MQTT error:', err.message);
       // "connack timeout": Drucker antwortet auf den Verbindungswunsch nicht — am A1/P1
       // typischerweise, weil der einzige lokale Slot (noch) belegt ist.

@@ -1,4 +1,4 @@
-import { loadMultiConfig, PrinterConfig } from './config.js';
+import { BridgeLang, loadMultiConfig, PrinterConfig } from './config.js';
 import type { PrinterBridgeState } from './server.js';
 import { Adapter, AmsSlot, FilamentWeight, PrinterSnapshot } from './adapters/types.js';
 import { CONTRACT_VERSION, EventType, IngestBody, MaterialLine } from './contract.js';
@@ -59,6 +59,14 @@ export interface BridgeDeps {
   currentConfig?: () => PrinterConfig;
   /** How long a poll waits for the shared outbox before it pushes status (real time). */
   flushWaitMs?: number;
+  /** UI language for adapter faults shown as the printer's error (default: the config). */
+  language?: () => BridgeLang;
+}
+
+/** The adapter's configuration fault (e.g. a refused access code) as the UI error text. */
+function faultMessage(adapter: Adapter, lang: BridgeLang): string | null {
+  const fault = adapter.getFault?.();
+  return fault ? fault.message[lang] : null;
 }
 
 /** A poll waits this long for job ends to go out first, then pushes status anyway. */
@@ -311,6 +319,7 @@ export async function runBridge(
   // Current config (e.g. a Bambu Cloud session delivered after the start), not the one
   // this loop was started with.
   const getCfg = deps.currentConfig ?? (() => loadMultiConfig().printers.find(p => p.id === cfg.id) ?? cfg);
+  const language = deps.language ?? (() => loadMultiConfig().language);
   const enricher = materialEnricher(adapter, getCfg, cloudFor);
   outbox.setEnricher(cfg.id, enricher);
 
@@ -421,7 +430,8 @@ export async function runBridge(
       await flushBriefly(outbox, deps.flushWaitMs ?? FLUSH_WAIT_MS);
       await pushStatus(cfg, snapshot, send);
       state.lastPushAt = new Date();
-      state.error = null;
+      // Pushing works; what remains is a problem the adapter found (wrong access code).
+      state.error = faultMessage(adapter, language());
       consecutiveErrors = 0;
 
       const progress = snapshot.progressPct != null ? ` ${snapshot.progressPct}%` : '';
