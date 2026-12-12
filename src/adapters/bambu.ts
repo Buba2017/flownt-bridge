@@ -192,6 +192,28 @@ export function activeTrayFromExtruder(dev: BambuPrint['device']): number | unde
   return unit * 4 + slot;
 }
 
+/**
+ * Active tray of the merged state. `ams.tray_now` is the printer's own global tray
+ * number and the value every frame can carry; the `device.extruder` block is only part
+ * of full reports and stays in the merged state as a cache. On single-nozzle printers
+ * (one extruder entry, or none) tray_now is therefore authoritative: a partial frame
+ * `{ams:{tray_now:"254"}}` after a swap to the external spool must not lose against a
+ * cached `snow` of the AMS slot used before (v0.10.0 regression: the external spool box
+ * never appeared). Only dual-nozzle printers need the extruder block, because their
+ * tray_now holds the slot within the unit (H2C: tray_now "2" for B3). Even there a cached
+ * "no tray" (255) never overrides a tray_now that is unambiguous in the global encoding
+ * (external spool 254, AMS HT 128+).
+ */
+export function activeTray(st: BambuPrint): number | undefined {
+  const trayNow = toInt(st.ams?.tray_now);
+  const info = st.device?.extruder?.info;
+  const dualNozzle = Array.isArray(info) && info.length > 1;
+  if (!dualNozzle) return trayNow ?? activeTrayFromExtruder(st.device);
+  const fromExtruder = activeTrayFromExtruder(st.device);
+  if ((fromExtruder == null || fromExtruder === 255) && trayNow != null && trayNow >= 128 && trayNow <= 254) return trayNow;
+  return fromExtruder ?? trayNow;
+}
+
 function normalizeColor(raw?: string): string {
   if (!raw) return '#888888';
   // Bambu sendet "0xFFAA00FF" (mit Alpha) oder "0xFFAA00" → "#FFAA00"
@@ -649,7 +671,6 @@ export class BambuAdapter implements Adapter {
     const st = this.state as BambuPrint;
     const prev = this.snapshot;
     const ams = st.ams;
-    const trayNow = toInt(ams?.tray_now);
     const layerNum = toInt(st.layer_num ?? st['3D']?.layer_num);
     const totalLayers = toInt(st.total_layer_num ?? st['3D']?.total_layer_num);
     const startS = toInt(st.gcode_start_time);
@@ -671,7 +692,7 @@ export class BambuAdapter implements Adapter {
       tempBed: num(st.bed_temper) ?? undefined,
       etaSec: num(st.mc_remaining_time) != null ? num(st.mc_remaining_time)! * 60 : undefined,
       amsSlots: ams?.ams ? parseAmsSlots(ams) : undefined,
-      activeMqttSlot: activeTrayFromExtruder(st.device) ?? trayNow,
+      activeMqttSlot: activeTray(st),
       jobState: gcodeState !== undefined ? mapJobState(gcodeState) : prev.jobState,
       hms: Array.isArray(st.hms) ? parseHms(st.hms) : undefined,
       printError: typeof st.print_error === 'number' ? formatPrintError(st.print_error) : undefined,
