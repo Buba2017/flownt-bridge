@@ -23,7 +23,7 @@ import {
   isSameOriginRequest, newSecret, normalizeOriginEntry, originPolicy, safeEqual,
 } from './http-auth.js';
 import { createLogger } from './logger.js';
-import { buildDiagnosticsZip, healthReport, setBindFallback } from './diagnostics.js';
+import { buildDiagnosticsZip, healthReport, knownSecrets, redactText, setBindFallback } from './diagnostics.js';
 
 const log = createLogger('server');
 const PORT = Number(process.env.FLOWNT_BRIDGE_PORT) || 7432;
@@ -1331,7 +1331,10 @@ export function createApp(callbacks: ServerCallbacks, options: AppOptions = {}) 
     if (!isLoopbackAddress(req.socket.remoteAddress) && !(admin.enabled && admin.check(req))) {
       return res.status(403).json({ error: 'forbidden', hint: 'Only from this computer, or with FLOWNT_BRIDGE_ADMIN_PASSWORD as Bearer token.' });
     }
-    res.json(await healthReport(printerStates));
+    // Free-text fields (printers[].error, sync errors) can quote URLs with credentials or
+    // tokens: scrub the whole document like the diagnostics bundle.
+    const report = JSON.stringify(await healthReport(printerStates));
+    res.type('application/json').send(redactText(report, knownSecrets(loadMultiConfig())));
   });
 
   // ── Setup UI: headers, optional login, CSRF ─────────────────────────────────

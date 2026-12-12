@@ -16,6 +16,9 @@ delete process.env.FLOWNT_CAMERA_ORIGINS;
 
 const T1 = '11111111-1111-4111-8111-111111111111';
 const T2 = '22222222-2222-4222-8222-222222222222';
+const T3 = '44444444-4444-4444-8444-444444444444';
+const URL_PW = 'SuperSecretPw';
+const PLUG_PW = 'Plug%40Secret';
 const ACCESS_CODE = 'ac0de123';
 const CLOUD_PW = 'cloud-secret-pw';
 const MOON_KEY = 'moonraker-api-key-xyz';
@@ -31,6 +34,9 @@ writeFileSync(join(home, '.flownt-bridge', 'config.json'), JSON.stringify({
       bambuCloudToken: { accessToken: CLOUD_ACCESS, refreshToken: CLOUD_REFRESH }, flowntPrinterId: 'f1', managed: true },
     { id: 'p2', name: 'Voron', flowntAuthToken: T2, adapterType: 'moonraker', adapterUrl: 'http://10.0.0.6',
       adapterApiKey: MOON_KEY, adapterSerial: '', pollingIntervalMs: 30000, flowntPrinterId: 'f2', managed: true },
+    // Credentials inside URLs (Moonraker behind basic auth, Shelly with a password).
+    { id: 'p3', name: 'Ender', flowntAuthToken: T3, adapterType: 'moonraker', adapterUrl: `http://admin:${URL_PW}@10.0.0.7`,
+      adapterApiKey: '', adapterSerial: '', pollingIntervalMs: 30000, smartPlugType: 'shelly', smartPlugUrl: `http://admin:${PLUG_PW}@10.0.0.8/` },
   ],
 }));
 
@@ -44,6 +50,7 @@ for (const id of ['p1', 'p2']) {
     adapter: { getSnapshot: async () => ({ status: 'idle' }), sendCommand: async (cmd) => { sent.push({ printer: id, cmd }); } },
   });
 }
+printerStates.set('p3', { snapshot: null, lastPushAt: null, running: true, error: `connect ECONNREFUSED http://admin:${URL_PW}@10.0.0.7/printer/info`, adapter: null });
 const updates: string[] = [];
 const callbacks = {
   onAdd: () => {}, onUpdate: (c: { id: string }) => { updates.push(c.id); }, onDelete: () => {},
@@ -247,9 +254,12 @@ test('/healthz reports versions and per-printer state without secrets; providers
   try {
     const res = await fetch(`${base}/healthz`);
     assert.equal(res.status, 200);
+    assert.match(res.headers.get('content-type') ?? '', /application\/json/);
     const text = await res.text();
-    for (const secret of [T1, T2, ACCESS_CODE, CLOUD_PW, MOON_KEY]) assert.ok(!text.includes(secret));
+    for (const secret of [T1, T2, T3, ACCESS_CODE, CLOUD_PW, MOON_KEY, URL_PW, PLUG_PW]) assert.ok(!text.includes(secret), `healthz leaks ${secret}`);
     const body = JSON.parse(text);
+    const p3 = body.printers.find((p: { id: string }) => p.id === 'p3');
+    assert.equal(p3.error, 'connect ECONNREFUSED http://admin:[redacted]@10.0.0.7/printer/info');
     assert.equal(body.contract_version, CONTRACT_VERSION);
     assert.match(body.bridge_version, /^\d+\.\d+\.\d+/);
     assert.equal(typeof body.uptime_s, 'number');
@@ -279,11 +289,20 @@ test('/diagnostics.zip is redacted and refuses cross-site requests', async () =>
   assert.deepEqual(Object.keys(files).sort(), ['config.redacted.json', 'events.json', 'health.json', 'recent.log', 'versions.json']);
   for (const [name, data] of Object.entries(files)) {
     const text = strFromU8(data);
-    for (const secret of [T1, T2, ACCESS_CODE, CLOUD_PW, MOON_KEY, CLOUD_ACCESS, CLOUD_REFRESH, 'abc.def']) assert.ok(!text.includes(secret), `${name} leaks ${secret}`);
+    for (const secret of [T1, T2, T3, ACCESS_CODE, CLOUD_PW, MOON_KEY, CLOUD_ACCESS, CLOUD_REFRESH, 'abc.def', URL_PW, PLUG_PW, 'Plug@Secret']) {
+      assert.ok(!text.includes(secret), `${name} leaks ${secret}`);
+    }
   }
   const cfg = JSON.parse(strFromU8(files['config.redacted.json']));
   assert.equal(cfg.printers[0].flowntAuthToken, '[redacted]');
   assert.equal(cfg.printers[0].adapterSerial, '00M000');
+  assert.equal(cfg.printers[0].adapterUrl, '10.0.0.5', 'a bare address stays readable');
+  assert.equal(cfg.printers[2].adapterUrl, 'http://[redacted]@10.0.0.7');
+  assert.equal(cfg.printers[2].smartPlugUrl, 'http://[redacted]@10.0.0.8/');
+  const { redactText, knownSecrets } = await import('../src/diagnostics.js');
+  assert.ok(knownSecrets(loadMultiConfig()).includes('Plug@Secret'), 'URL passwords are known in decoded form too');
+  assert.equal(redactText('plug http://admin:Plug@Secret@10.0.0.8/rpc failed', knownSecrets(loadMultiConfig())), 'plug http://admin:[redacted]@10.0.0.8/rpc failed');
+  assert.equal(redactText('GET http://u:p@h/x', []), 'GET http://u:[redacted]@h/x', 'any scheme, even unknown passwords');
   assert.deepEqual(cfg.printers[0].bambuCloudToken, { accessToken: '[redacted]', expiresAt: 1 });
   assert.match(strFromU8(files['recent.log']), /leaky line token=\[redacted\]/);
 });

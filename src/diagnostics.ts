@@ -93,6 +93,25 @@ const REDACTED = '[redacted]';
 const redact = (v: string | undefined) => (v ? REDACTED : v);
 const maskEmail = (e: string | undefined) => e?.replace(/^(.).*(@.*)$/, '$1***$2');
 
+// Credentials inside a URL (`http://user:pw@host`), as some Moonraker/Shelly setups use.
+const URL_USERINFO = /^([a-z][a-z0-9+.-]*:\/\/)([^@/\s]+)@/i;
+
+/** The URL with its user:password part blanked; other strings (bare IPs) unchanged. */
+export function redactUrl(url: string | undefined): string | undefined {
+  return url?.replace(URL_USERINFO, `$1${REDACTED}@`);
+}
+
+/** Password of a `scheme://user:pw@host` URL, raw and decoded; empty when there is none. */
+function urlPasswords(url: string | undefined): string[] {
+  const userinfo = url ? URL_USERINFO.exec(url)?.[2] : undefined;
+  const i = userinfo?.indexOf(':') ?? -1;
+  if (!userinfo || i < 0) return [];
+  const raw = userinfo.slice(i + 1);
+  let decoded = raw;
+  try { decoded = decodeURIComponent(raw); } catch { /* keep raw */ }
+  return [raw, decoded];
+}
+
 /** Config without tokens, access codes and passwords (presence stays visible). */
 export function redactConfig(cfg: MultiConfig): unknown {
   return {
@@ -101,6 +120,8 @@ export function redactConfig(cfg: MultiConfig): unknown {
       ...p,
       flowntAuthToken: redact(p.flowntAuthToken),
       adapterApiKey: redact(p.adapterApiKey),
+      adapterUrl: redactUrl(p.adapterUrl),
+      smartPlugUrl: redactUrl(p.smartPlugUrl),
       bambuCloudPassword: redact(p.bambuCloudPassword),
       bambuCloudEmail: maskEmail(p.bambuCloudEmail),
       // The Bambu Cloud session is account access: only whether it is there and when it expires.
@@ -115,7 +136,8 @@ export function redactConfig(cfg: MultiConfig): unknown {
 export function knownSecrets(cfg: MultiConfig, env: NodeJS.ProcessEnv = process.env): string[] {
   const values = [
     ...cfg.printers.flatMap(p => [p.flowntAuthToken, p.adapterApiKey, p.bambuCloudPassword,
-      p.bambuCloudToken?.accessToken, p.bambuCloudToken?.refreshToken]),
+      p.bambuCloudToken?.accessToken, p.bambuCloudToken?.refreshToken,
+      ...urlPasswords(p.adapterUrl), ...urlPasswords(p.smartPlugUrl)]),
     cfg.link?.bridgeToken,
     ...(cfg.removedSecrets ?? []).map(t => t.adapterApiKey),
     env.FLOWNT_BRIDGE_ADMIN_PASSWORD, env.FLOWNT_PAIRING_CODE,
@@ -127,9 +149,10 @@ export function knownSecrets(cfg: MultiConfig, env: NodeJS.ProcessEnv = process.
 export function redactText(text: string, secrets: string[]): string {
   let out = text;
   for (const s of secrets) out = out.split(s).join(REDACTED).split(s.toLowerCase()).join(REDACTED);
+  // Any `scheme://user:password@` (rtsps camera URLs, Moonraker/Shelly behind basic auth).
   return out
     .replace(/(Bearer\s+)\S+/gi, `$1${REDACTED}`)
-    .replace(/(rtsps?:\/\/[^:/\s@]+:)[^@\s]+@/gi, `$1${REDACTED}@`);
+    .replace(/(\b[a-z][a-z0-9+.-]*:\/\/[^:/\s@]+:)[^@\s]+@/gi, `$1${REDACTED}@`);
 }
 
 // ── Bundle ────────────────────────────────────────────────────────────────────
