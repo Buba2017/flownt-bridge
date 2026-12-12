@@ -19,15 +19,17 @@ import tls from 'node:tls';
 // - Some X2D firmware answers port 990 with garbage after a failed handshake; after a
 //   connection-level failure the printer is left alone for a few minutes.
 //
-// Nothing here may hang: one deadline covers connect, login and the transfer (scaled
-// with the file size), every wait for a reply or for data has an inactivity timeout, and
-// on any failure both sockets are destroyed and all pending waits are rejected.
+// Nothing here may hang: a deadline covers connect and login, and every transfer in the
+// session gets a fresh one (scaled with the file size for downloads) — a session that
+// looks through many folders must not run into the budget of its first operation. Every
+// wait for a reply or for data has an inactivity timeout, and on any failure both
+// sockets are destroyed and all pending waits are rejected.
 
 interface Reply { code: number; text: string }
 
 export interface FtpsOptions {
   port?: number;
-  /** Deadline for connect + login + a listing; downloads add size / bytesPerSec. */
+  /** Deadline for connect + login, and for each listing; downloads add size / bytesPerSec. */
   baseTimeoutMs?: number;
   /** Assumed minimum transfer rate for the download deadline. */
   bytesPerSec?: number;
@@ -175,11 +177,10 @@ export class FtpsSession {
     return null;
   }
 
-  /** Downloads a file; the session deadline is extended by its size. */
+  /** Downloads a file; its deadline is extended by the file size. */
   async retr(path: string): Promise<Buffer> {
     const size = await this.size(path);
-    this.setDeadline(this.o.baseTimeoutMs + ((size ?? 0) / this.o.bytesPerSec) * 1000);
-    const buf = await this.transfer(`RETR ${path}`);
+    const buf = await this.transfer(`RETR ${path}`, this.o.baseTimeoutMs + ((size ?? 0) / this.o.bytesPerSec) * 1000);
     if (size != null && buf.length !== size) throw new FtpsError(`FTPS: got ${buf.length} of ${size} bytes`);
     return buf;
   }
@@ -195,7 +196,10 @@ export class FtpsSession {
   }
 
   /** Runs one data-channel transfer (RETR/NLST/LIST) and returns the received bytes. */
-  private async transfer(command: string): Promise<Buffer> {
+  private async transfer(command: string, deadlineMs = this.o.baseTimeoutMs): Promise<Buffer> {
+    // Each transfer has its own deadline (the SD card search runs many LISTs in one
+    // session; the caller bounds the whole search separately).
+    this.setDeadline(deadlineMs);
     const c = this.c;
     const pasv = await c.cmd('PASV', [227]);
     const m = /\((\d+),(\d+),(\d+),(\d+),(\d+),(\d+)\)/.exec(pasv.text);

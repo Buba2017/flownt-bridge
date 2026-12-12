@@ -312,13 +312,21 @@ const FETCH_RETRY_MS = 2 * 60_000;
 
 const isMissing = (e: unknown) => e instanceof FtpsError && e.code === 550;
 
+/** Upper bound for one search of the SD card (all folder listings together). */
+export const SD_WALK_BUDGET_MS = 3 * 60_000;
+
 /**
  * Searches the SD card for the print file (depth and noise folders limited, so large
  * cards stay cheap). Uses our own client's LIST: basic-ftp gets 522 on X1C/X2D/H2C.
+ * Each LIST has its own FTPS deadline; the search as a whole stops at `until` (epoch ms)
+ * with a permanent error, so a huge card does not keep the session busy for good.
  */
-async function walkSd(s: FtpsSession, dir: string, matches: (name: string) => boolean, depth: number): Promise<string | null> {
+export async function walkSd(
+  s: FtpsSession, dir: string, matches: (name: string) => boolean, depth: number, until = Date.now() + SD_WALK_BUDGET_MS,
+): Promise<string | null> {
   const MAX_DEPTH = 3;
   const SKIP_DIRS = new Set(['timelapse', 'ipcam', 'logger', 'log', 'cache', 'model']);
+  if (Date.now() > until) throw new FtpsError(`SD card search exceeded its budget of ${Math.round(SD_WALK_BUDGET_MS / 60_000)} min`, undefined, true);
   let entries: DirEntry[];
   try { entries = await s.list(dir); } catch (e) { if (isMissing(e)) return null; throw e; }
   const file = entries.find(e => !e.isDir && matches(e.name));
@@ -326,7 +334,7 @@ async function walkSd(s: FtpsSession, dir: string, matches: (name: string) => bo
   if (depth >= MAX_DEPTH) return null;
   for (const e of entries) {
     if (!e.isDir || e.name.startsWith('.') || SKIP_DIRS.has(e.name.toLowerCase())) continue;
-    const found = await walkSd(s, joinPath(dir, e.name), matches, depth + 1);
+    const found = await walkSd(s, joinPath(dir, e.name), matches, depth + 1, until);
     if (found) return found;
   }
   return null;
