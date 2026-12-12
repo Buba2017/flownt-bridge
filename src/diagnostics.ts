@@ -13,6 +13,9 @@ import type { PrinterBridgeState } from './server.js';
 // may contain tokens, access codes or passwords.
 
 const startedAt = new Date();
+// FLOWNT_BRIDGE_HOST ignored because no admin password was set (see server.ts resolveBind).
+let bindFallback = false;
+export function setBindFallback(value: boolean): void { bindFallback = value; }
 const ageS = (d: Date | null | undefined) => (d ? Math.max(0, Math.round((Date.now() - d.getTime()) / 1000)) : null);
 
 export interface PrinterHealth {
@@ -53,9 +56,9 @@ export async function healthReport(states: Map<string, PrinterBridgeState>) {
       error: s?.error ?? null,
     };
   });
-  const { link, lastSyncAt, lastSyncError, pendingRemoval } = linkStatus();
+  const { link, lastSyncAt, lastSyncError, pendingRemoval, undecryptableSecrets } = linkStatus();
   const { outbox = null, ...providers } = await collectHealthProviders();
-  const degraded = printers.some(p => p.running && !p.connected) || !!lastSyncError || !!pendingRemoval;
+  const degraded = printers.some(p => p.running && !p.connected) || !!lastSyncError || !!pendingRemoval || undecryptableSecrets > 0;
   return {
     status: degraded ? 'degraded' : 'ok',
     bridge_version: BRIDGE_VERSION,
@@ -63,6 +66,8 @@ export async function healthReport(states: Map<string, PrinterBridgeState>) {
     node_version: process.version,
     uptime_s: Math.round(process.uptime()),
     started_at: startedAt.toISOString(),
+    /** True when FLOWNT_BRIDGE_HOST was ignored (no FLOWNT_BRIDGE_ADMIN_PASSWORD): UI only on this computer. */
+    bind_fallback: bindFallback,
     link: link
       ? {
           paired: true,
@@ -72,6 +77,8 @@ export async function healthReport(states: Map<string, PrinterBridgeState>) {
           pending_removal: pendingRemoval
             ? { printers: pendingRemoval.printerIds.length, since: pendingRemoval.since.toISOString(), confirmations: pendingRemoval.confirmations }
             : null,
+          /** Secrets Flownt delivers that this bridge cannot decrypt (> 0: pair the bridge again in Flownt). */
+          undecryptable_secrets: undecryptableSecrets,
         }
       : { paired: false },
     printers,
@@ -84,7 +91,25 @@ export async function healthReport(states: Map<string, PrinterBridgeState>) {
 
 const REDACTED = '[redacted]';
 const redact = (v: string | undefined) => (v ? REDACTED : v);
-const maskEmail = (e: string | undefined) => e?.replace(/^(.).*(@.*)$/, '$1***$2');
+
+// Credentials inside a URL (`http://user:pw@host`), as some Moonraker/Shelly setups use.
+const URL_USERINFO = /^([a-z][a-z0-9+.-]*:\/\/)([^@/\s]+)@/i;
+
+/** The URL with its user:password part blanked; other strings (bare IPs) unchanged. */
+export function redactUrl(url: string | undefined): string | undefined {
+  return url?.replace(URL_USERINFO, `$1${REDACTED}@`);
+}
+
+/** Password of a `scheme://user:pw@host` URL, raw and decoded; empty when there is none. */
+function urlPasswords(url: string | undefined): string[] {
+  const userinfo = url ? URL_USERINFO.exec(url)?.[2] : undefined;
+  const i = userinfo?.indexOf(':') ?? -1;
+  if (!userinfo || i < 0) return [];
+  const raw = userinfo.slice(i + 1);
+  let decoded = raw;
+  try { decoded = decodeURIComponent(raw); } catch { /* keep raw */ }
+  return [raw, decoded];
+}
 
 /** Config without tokens, access codes and passwords (presence stays visible). */
 export function redactConfig(cfg: MultiConfig): unknown {
@@ -94,8 +119,8 @@ export function redactConfig(cfg: MultiConfig): unknown {
       ...p,
       flowntAuthToken: redact(p.flowntAuthToken),
       adapterApiKey: redact(p.adapterApiKey),
-      bambuCloudPassword: redact(p.bambuCloudPassword),
-      bambuCloudEmail: maskEmail(p.bambuCloudEmail),
+      adapterUrl: redactUrl(p.adapterUrl),
+      smartPlugUrl: redactUrl(p.smartPlugUrl),
       // The Bambu Cloud session is account access: only whether it is there and when it expires.
       bambuCloudToken: p.bambuCloudToken ? { accessToken: REDACTED, expiresAt: p.bambuCloudToken.expiresAt } : undefined,
     })),
@@ -107,8 +132,9 @@ export function redactConfig(cfg: MultiConfig): unknown {
 /** Every secret value currently known to the bridge (for scrubbing free text). */
 export function knownSecrets(cfg: MultiConfig, env: NodeJS.ProcessEnv = process.env): string[] {
   const values = [
-    ...cfg.printers.flatMap(p => [p.flowntAuthToken, p.adapterApiKey, p.bambuCloudPassword,
-      p.bambuCloudToken?.accessToken, p.bambuCloudToken?.refreshToken]),
+    ...cfg.printers.flatMap(p => [p.flowntAuthToken, p.adapterApiKey,
+      p.bambuCloudToken?.accessToken, p.bambuCloudToken?.refreshToken,
+      ...urlPasswords(p.adapterUrl), ...urlPasswords(p.smartPlugUrl)]),
     cfg.link?.bridgeToken,
     ...(cfg.removedSecrets ?? []).map(t => t.adapterApiKey),
     env.FLOWNT_BRIDGE_ADMIN_PASSWORD, env.FLOWNT_PAIRING_CODE,
@@ -120,9 +146,10 @@ export function knownSecrets(cfg: MultiConfig, env: NodeJS.ProcessEnv = process.
 export function redactText(text: string, secrets: string[]): string {
   let out = text;
   for (const s of secrets) out = out.split(s).join(REDACTED).split(s.toLowerCase()).join(REDACTED);
+  // Any `scheme://user:password@` (rtsps camera URLs, Moonraker/Shelly behind basic auth).
   return out
     .replace(/(Bearer\s+)\S+/gi, `$1${REDACTED}`)
-    .replace(/(rtsps?:\/\/[^:/\s@]+:)[^@\s]+@/gi, `$1${REDACTED}@`);
+    .replace(/(\b[a-z][a-z0-9+.-]*:\/\/[^:/\s@]+:)[^@\s]+@/gi, `$1${REDACTED}@`);
 }
 
 // ── Bundle ────────────────────────────────────────────────────────────────────

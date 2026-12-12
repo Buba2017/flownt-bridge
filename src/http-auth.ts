@@ -37,11 +37,44 @@ export function normalizeOrigin(value: string): string | null {
   }
 }
 
-/** Extra origins from FLOWNT_ALLOWED_ORIGINS and the older FLOWNT_CAMERA_ORIGINS (comma-separated). */
+const PATTERN_PREFIX = 'https://*';
+/**
+ * A placeholder origin for hosts that change per deployment, e.g. Vercel previews
+ * (`https://*-buba2017s-projects.vercel.app`) or a wildcard subdomain (`https://*.example.com`).
+ * Only https, exactly one `*` right after the scheme, and the suffix starts with `.` or `-`
+ * and carries a dot of its own, so a pattern can never cover a whole top-level domain
+ * (`https://*.com`) or the bare scheme. Placeholders are never part of
+ * DEFAULT_ALLOWED_ORIGINS; they only come from the environment or the setup UI.
+ */
+const ORIGIN_PATTERN = /^https:\/\/\*([.-][a-z0-9-]*(?:\.[a-z0-9-]+)+)$/;
+
+/** An exact origin or a placeholder pattern in canonical form, or null if neither. */
+export function normalizeOriginEntry(value: string): string | null {
+  const v = value.trim().toLowerCase().replace(/\/+$/, '');
+  if (v.includes('*')) return ORIGIN_PATTERN.test(v) && !v.includes('..') ? v : null;
+  return normalizeOrigin(v);
+}
+
+export function isOriginPattern(entry: string): boolean {
+  return entry.startsWith(PATTERN_PREFIX);
+}
+
+/**
+ * Whether a normalized origin is covered by an entry: equal to an exact origin, or (for a
+ * placeholder) an https origin that ends with the suffix with at least one character in
+ * front of it.
+ */
+export function originMatches(entry: string, origin: string): boolean {
+  if (!isOriginPattern(entry)) return entry === origin;
+  const suffix = entry.slice(PATTERN_PREFIX.length);
+  return origin.startsWith('https://') && origin.endsWith(suffix) && origin.length > 'https://'.length + suffix.length;
+}
+
+/** Extra origins (exact or placeholder) from FLOWNT_ALLOWED_ORIGINS and the older FLOWNT_CAMERA_ORIGINS (comma-separated). */
 export function envAllowedOrigins(env: NodeJS.ProcessEnv = process.env): string[] {
   return [env.FLOWNT_ALLOWED_ORIGINS, env.FLOWNT_CAMERA_ORIGINS]
     .flatMap(v => (v ?? '').split(','))
-    .map(normalizeOrigin)
+    .map(normalizeOriginEntry)
     .filter((o): o is string => !!o);
 }
 
@@ -50,13 +83,13 @@ export function envAllowedOrigins(env: NodeJS.ProcessEnv = process.env): string[
  * (origins saved in the setup UI). `extra` is read per call, so UI changes apply at once.
  */
 export function originPolicy(extra: () => string[] = () => [], env: NodeJS.ProcessEnv = process.env) {
-  const fixed = new Set([...DEFAULT_ALLOWED_ORIGINS, ...envAllowedOrigins(env)]);
+  const fixed = [...DEFAULT_ALLOWED_ORIGINS, ...envAllowedOrigins(env)];
   return (origin: string | undefined): boolean => {
     if (!origin) return false;
     const o = normalizeOrigin(origin);
     if (!o) return false;
-    if (fixed.has(o) || LOCAL_HTTP_ORIGIN.test(o)) return true;
-    return extra().some(e => normalizeOrigin(e) === o);
+    if (LOCAL_HTTP_ORIGIN.test(o) || fixed.some(e => originMatches(e, o))) return true;
+    return extra().some(e => { const entry = normalizeOriginEntry(e); return !!entry && originMatches(entry, o); });
   };
 }
 
@@ -76,8 +109,9 @@ export function hostName(hostHeader: string | undefined): string | null {
 /**
  * A DNS-rebinding page reaches the bridge under an attacker-controlled public domain.
  * Only names that cannot be such a domain are answered: IP literals, localhost,
- * single-label LAN names, mDNS/private suffixes, this machine's host name and the names
- * listed in FLOWNT_BRIDGE_ALLOWED_HOSTS. Never the host of FLOWNT_PUBLIC_URL: that name is
+ * single-label LAN names, mDNS/private suffixes (including `fritz.box`, the local name
+ * space of AVM routers, which never resolves on the public internet), this machine's host
+ * name and the names listed in FLOWNT_BRIDGE_ALLOWED_HOSTS. Never the host of FLOWNT_PUBLIC_URL: that name is
  * for the camera tunnel only (the caller lets /camera/ through), and through a tunnel on
  * this computer every request looks local, so the setup UI must not answer under it.
  */
@@ -106,7 +140,7 @@ export function hostPolicy(env: NodeJS.ProcessEnv = process.env) {
     if (isIP(name)) return true;
     if (name === 'localhost' || name.endsWith('.localhost')) return true;
     if (!name.includes('.')) return true;
-    if (/\.(local|lan|internal|home\.arpa)$/.test(name)) return true;
+    if (/\.(local|lan|internal|home\.arpa|fritz\.box)$/.test(name)) return true;
     return extra.has(name);
   };
 }
@@ -183,14 +217,30 @@ export function parseCookies(header: string | undefined): Record<string, string>
 }
 
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+// Brute-force protection. Per address: MAX_FAILS misses within FAIL_WINDOW_MS lock the
+// address for LOCK_MS, counted from the miss that completed the lockout (not from the
+// first miss, which let a steady guesser continue 10 min after its first try). Across
+// all addresses: GLOBAL_MAX_FAILS misses within the window lock everyone, because an
+// attacker with an IPv6 /64 or a botnet has as many addresses as it likes. Each further
+// global lockout without a quiet window in between doubles the duration.
 const FAIL_WINDOW_MS = 10 * 60 * 1000;
 const MAX_FAILS = 10;
+const LOCK_MS = 10 * 60 * 1000;
+const GLOBAL_MAX_FAILS = 50;
+const GLOBAL_LOCK_MAX_MS = 6 * 60 * 60 * 1000;
+const MAX_TRACKED_ADDRESSES = 1000;
+
+interface FailRecord { count: number; since: number; lockedUntil: number }
 
 /** Optional password for the setup UI (FLOWNT_BRIDGE_ADMIN_PASSWORD), with in-memory sessions. */
 export class AdminAuth {
   readonly cookieName: string;
   private sessions = new Map<string, number>();
-  private fails = new Map<string, { count: number; since: number }>();
+  private fails = new Map<string, FailRecord>();
+  private global: FailRecord = { count: 0, since: 0, lockedUntil: 0 };
+  /** Consecutive global lockouts (escalation); reset after a quiet window. */
+  private globalLockouts = 0;
+  private lastGlobalLockEnd = 0;
 
   constructor(
     private readonly password: string | undefined,
@@ -204,18 +254,60 @@ export class AdminAuth {
 
   get enabled(): boolean { return !!this.password; }
 
-  /** Whether too many failed logins came from this address recently. */
+  /** Whether this address, or everyone, is locked out after too many failed logins. */
   locked(remote: string): boolean {
+    return this.globalLocked() || this.addressLocked(remote);
+  }
+
+  /** Whether all addresses are locked out (global miss counter); unlocks when the time is up. */
+  globalLocked(): boolean {
+    const g = this.global;
+    if (!g.lockedUntil) return false;
+    if (this.now() < g.lockedUntil) return true;
+    g.lockedUntil = 0;
+    g.count = 0;
+    return false;
+  }
+
+  private addressLocked(remote: string): boolean {
     const f = this.fails.get(remote);
     if (!f) return false;
-    if (this.now() - f.since > FAIL_WINDOW_MS) { this.fails.delete(remote); return false; }
-    return f.count >= MAX_FAILS;
+    const now = this.now();
+    if (f.lockedUntil) {
+      if (now < f.lockedUntil) return true;
+      this.fails.delete(remote); // the lock is over: a fresh count
+      return false;
+    }
+    if (now - f.since > FAIL_WINDOW_MS) this.fails.delete(remote);
+    return false;
   }
 
   private fail(remote: string): void {
-    const f = this.fails.get(remote) ?? { count: 0, since: this.now() };
+    const now = this.now();
+    let f = this.fails.get(remote);
+    if (!f || now - f.since > FAIL_WINDOW_MS) f = { count: 0, since: now, lockedUntil: 0 };
     f.count++;
+    if (f.count >= MAX_FAILS && !f.lockedUntil) f.lockedUntil = now + LOCK_MS;
     this.fails.set(remote, f);
+    if (this.fails.size > MAX_TRACKED_ADDRESSES) {
+      for (const [addr, r] of this.fails) {
+        if (now - r.since > FAIL_WINDOW_MS && now >= r.lockedUntil) this.fails.delete(addr);
+      }
+    }
+
+    const g = this.global;
+    // A quiet window after the last global lockout ends the escalation.
+    if (this.lastGlobalLockEnd && now - this.lastGlobalLockEnd > FAIL_WINDOW_MS) {
+      this.globalLockouts = 0;
+      this.lastGlobalLockEnd = 0;
+    }
+    if (now - g.since > FAIL_WINDOW_MS) { g.count = 0; g.since = now; }
+    g.count++;
+    if (g.count >= GLOBAL_MAX_FAILS) {
+      this.globalLockouts++;
+      g.lockedUntil = now + Math.min(LOCK_MS * 2 ** (this.globalLockouts - 1), GLOBAL_LOCK_MAX_MS);
+      this.lastGlobalLockEnd = g.lockedUntil;
+    }
   }
 
   /** Returns a new session id, or null for a wrong password. */

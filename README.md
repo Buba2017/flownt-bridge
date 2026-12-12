@@ -126,6 +126,12 @@ drucken** oder **Beides**. Die Rolle lässt sich jederzeit ändern.
 Danach kommen Drucker und Access Codes automatisch aus Flownt, und die Bridge gleicht sich
 regelmäßig mit Flownt ab. In der Bridge muss nichts weiter eingetragen werden.
 
+Access Codes verschlüsselt Flownt für den Schlüssel dieser Bridge (`bridge-key.pem`). Kann die
+Bridge einen gelieferten Code nicht entschlüsseln (z. B. nach einer Neuinstallation mit neuem
+Schlüssel), bestätigt sie ihn nicht — Flownt behält ihn —, zeigt auf der Statusseite den Hinweis
+„Zugangscodes konnten nicht entschlüsselt werden“ und meldet die Anzahl unter `/healthz`
+(`link.undecryptable_secrets`). Abhilfe: die Bridge in Flownt neu koppeln.
+
 Auf einem Rechner ohne Browser (z. B. Server) koppelt die Bridge beim Start einmalig über die
 Umgebungsvariable `FLOWNT_PAIRING_CODE`, optional mit `FLOWNT_BRIDGE_NAME`.
 
@@ -164,8 +170,9 @@ die etwas liefert:
    lesbar ist, etwa bei H2C/X2D-Aufträgen im internen Speicher. Dafür in Flownt unter
    **Drucker & Geräte → Mit Bambu Lab anmelden** die Option „Cloud-Verlauf für die
    Materialbuchung nutzen“ wählen. Flownt verschlüsselt die Cloud-Sitzung mit dem Schlüssel
-   dieser Bridge; die Bridge erneuert sie selbst. Alternativ gehen Zugangsdaten zur Bambu Cloud
-   in der lokalen Konfiguration, aber nur für Konten ohne Anmeldecode per E-Mail.
+   dieser Bridge; die Bridge erneuert sie selbst (siehe
+   [Bambu-Cloud-Sitzung auf dem Gerät](#bambu-cloud-sitzung-auf-dem-gerät)). Bambu-Zugangsdaten
+   werden in der Bridge nicht mehr eingetragen oder gespeichert.
 3. **Früherer gleicher Auftrag:** das Slicer-Gewicht eines früheren Laufs derselben Platte auf
    demselben Drucker (gleicher Name, Planzeit ±10 %), aus dem Cloud-Verlauf oder aus Flownt.
 4. **Schätzung aus der RFID-Restmenge** (nur Bambu-Spulen). Sie ist grob und dient nur, wenn
@@ -196,11 +203,11 @@ die Werte müssen in der Umgebung des Prozesses stehen, z. B. über systemd `Env
 | Variable | Standard | Zweck |
 |---|---|---|
 | `FLOWNT_EDGE_URL` | Backend von flownt.app | Edge-Functions-URL einer eigenen Flownt-Instanz, z. B. `https://<project-ref>.supabase.co/functions/v1` |
-| `FLOWNT_BRIDGE_HOST` | `127.0.0.1` und `::1` | Bind-Adresse. Nur wenn sie gesetzt ist (z. B. `0.0.0.0`), ist die Oberfläche aus dem LAN erreichbar; die Bridge warnt dann im Log |
+| `FLOWNT_BRIDGE_HOST` | `127.0.0.1` und `::1` | Bind-Adresse. Nur wenn sie gesetzt ist (z. B. `0.0.0.0`) **und** `FLOWNT_BRIDGE_ADMIN_PASSWORD` gesetzt ist, ist die Oberfläche aus dem LAN erreichbar. Ohne Passwort ignoriert die Bridge den Wert, bindet nur an Loopback (die Drucker laufen weiter), meldet das als Fehler im Log und als `bind_fallback: true` in `/healthz` |
 | `FLOWNT_BRIDGE_PORT` | `7432` | Port der Web-Oberfläche. Flownt spricht die Bridge im Browser unter Port 7432 an |
-| `FLOWNT_BRIDGE_ADMIN_PASSWORD` | – | Passwort für die Oberfläche (Login mit Sitzung, die 12 Stunden nach der letzten Nutzung abläuft). Skripte senden es als `Authorization: Bearer …`. **Pflicht, sobald die Bridge im LAN erreichbar ist** |
-| `FLOWNT_ALLOWED_ORIGINS` | – | Zusätzliche Browser-Origins, die die Bridge ansprechen dürfen (kommagetrennt, z. B. `https://flownt.example.com`). `FLOWNT_CAMERA_ORIGINS` gilt weiter als Alias |
-| `FLOWNT_BRIDGE_ALLOWED_HOSTS` | – | Zusätzliche Hostnamen, unter denen die Oberfläche aufgerufen werden darf (Schutz gegen DNS-Rebinding) |
+| `FLOWNT_BRIDGE_ADMIN_PASSWORD` | – | Passwort für die Oberfläche (Login mit Sitzung, die 12 Stunden nach der letzten Nutzung abläuft). Skripte senden es als `Authorization: Bearer …`. **Pflicht für `FLOWNT_BRIDGE_HOST`.** Nach 10 Fehlversuchen ist die Adresse 10 Minuten gesperrt (ab dem 10. Versuch gezählt), nach 50 Fehlversuchen von beliebigen Adressen alle Adressen, bei Wiederholung jeweils doppelt so lang |
+| `FLOWNT_ALLOWED_ORIGINS` | – | Zusätzliche Browser-Origins, die die Bridge ansprechen dürfen (kommagetrennt, z. B. `https://flownt.example.com`). Platzhalter mit genau einem `*` direkt nach `https://`, z. B. `https://*-dein-team.vercel.app` oder `https://*.example.com` (siehe [Sicherheitsmodell](#sicherheitsmodell-der-lokalen-api)). `FLOWNT_CAMERA_ORIGINS` gilt weiter als Alias |
+| `FLOWNT_BRIDGE_ALLOWED_HOSTS` | – | Zusätzliche Hostnamen, unter denen die Oberfläche aufgerufen werden darf (Schutz gegen DNS-Rebinding). Die 403-Seite nennt die passende Zeile für den abgelehnten Namen |
 | `FLOWNT_PUBLIC_URL` | – | Öffentliche HTTPS-Adresse der Bridge, z. B. für einen Kamera-Tunnel. Wird bei jedem Abgleich an Flownt gemeldet; unter ihrem Hostnamen antwortet die Bridge nur auf `/camera/` |
 | `FLOWNT_FFMPEG_PATH` | `ffmpeg` aus dem `PATH` | FFmpeg für RTSP-Kameras, siehe [CAMERA.md](CAMERA.md) |
 | `FLOWNT_PAIRING_CODE` | – | Koppelt die Bridge beim Start einmalig mit Flownt, solange sie noch nicht gekoppelt ist |
@@ -218,6 +225,9 @@ Die Installer für macOS und Windows speichern keine Umgebungsvariablen.
 curl -fsSL https://raw.githubusercontent.com/Buba2017/flownt-bridge/main/install.sh \
   | sudo FLOWNT_BRIDGE_HOST=0.0.0.0 FLOWNT_BRIDGE_ADMIN_PASSWORD='ein-langes-passwort' bash
 ```
+
+Beide Variablen gehören zusammen: `FLOWNT_BRIDGE_HOST` ohne Passwort wird ignoriert (siehe
+Tabelle), damit die Oberfläche mit Access Codes und Tokens nie ohne Login im Netz steht.
 
 Ohne Freigabe im LAN erreichst du die Oberfläche per SSH-Tunnel:
 `ssh -L 7432:127.0.0.1:7432 <user>@<server>` und dann `http://localhost:7432` öffnen.
@@ -254,9 +264,9 @@ unter dem die Bridge läuft:
 
 | Datei | Inhalt |
 |---|---|
-| `config.json` | Drucker, Tokens, Access Codes, Kopplung, Einstellungen (Dateirechte 0600) |
+| `config.json` | Drucker, Tokens, Access Codes, Kopplung, Einstellungen, ggf. die Bambu-Cloud-Sitzung (Dateirechte 0600) |
 | `outbox.json` | Druckende-Meldungen, die noch an Flownt zugestellt werden müssen |
-| `outbox-rejected.json` | Druckende-Meldungen, die Flownt dauerhaft abgelehnt hat (Anzahl unter `/healthz`) |
+| `outbox-rejected.json` | Druckende-Meldungen, die Flownt dauerhaft abgelehnt hat (Anzahl unter `/healthz`; auf der Statusseite über „Abgelehnte Meldungen erneut senden“ wieder in die Zustellung) |
 | `jobs/` | Zustand laufender Druckaufträge, damit ein Neustart mitten im Druck nichts verliert |
 | `bridge-key.pem` | Schlüssel der Bridge; Flownt verschlüsselt Access Codes für diese Bridge |
 
@@ -270,6 +280,44 @@ Logs:
 | Windows | `%LOCALAPPDATA%\flownt-bridge\bridge.log` |
 
 Dienst steuern (Linux, System-Dienst): `sudo systemctl stop|restart flownt-bridge`.
+
+### Bambu-Cloud-Sitzung auf dem Gerät
+
+Wer in Flownt unter **Drucker & Geräte → Mit Bambu Lab anmelden** die Option „Cloud-Verlauf für
+die Materialbuchung nutzen“ wählt, übergibt der Bridge eine **Sitzung des Bambu-Lab-Kontos**
+(Access Token und Refresh Token). Flownt verschlüsselt sie für den Schlüssel dieser Bridge
+(`bridge-key.pem`), hält selbst keinen Klartext und löscht den verschlüsselten Eintrag, sobald
+die Bridge den Empfang bestätigt hat.
+
+**Was auf dem Gerät liegt.** Die Bridge entschlüsselt die Sitzung und speichert sie je Drucker
+in `config.json` (`bambuCloudToken`, Dateirechte 0600, nur der Benutzer, unter dem die Bridge
+läuft). Sie liegt dort im Klartext, wie die Access Codes der Drucker und der Kopplungs-Token:
+die Bridge muss sie bei jedem Abruf verwenden und erneuert sie selbst, bevor sie abläuft. Ein
+Refresh Token ist ein dauerhafter Zugang zum Bambu-Konto, nicht nur zu einem Drucker. In
+`/healthz`, im Diagnosepaket und in der Oberfläche erscheint die Sitzung nie.
+
+**Warum so.** Der Cloud-Auftragsverlauf ist die einzige Quelle für den Materialverbrauch von
+Aufträgen, deren Druckdatei nicht lesbar ist (z. B. interner Speicher bei H2C/X2D). Ein
+Konto-Passwort in der Bridge-Konfiguration, wie es ältere Versionen erlaubten, ist dafür nicht
+mehr nötig und wird nicht mehr angenommen: Beim ersten Start entfernt die Bridge gespeicherte
+`bambuCloudEmail`/`bambuCloudPassword`-Felder aus `config.json`. Die einmalige Anmeldung in der
+Bridge-Oberfläche zum Abholen der Access Codes bleibt; dabei durchläuft das Passwort die Bridge
+nur für den Moment der Anmeldung und wird nie gespeichert.
+
+**So sicherst du das Gerät ab.**
+
+- Zugriff auf den Rechner der Bridge nur mit SSH-Schlüsseln (Passwort-Login in `sshd_config`
+  abschalten); auf einem Pi das Standardkonto umbenennen bzw. mit Schlüssel versehen.
+- Das Gerät physisch sichern (SD-Karte bzw. Festplatte sind ohne Verschlüsselung lesbar);
+  für einen Server ist eine verschlüsselte Platte sinnvoll.
+- Die Bridge unter einem eigenen Benutzer laufen lassen (macht der Linux-Installer mit `sudo`);
+  `config.json` und `bridge-key.pem` gehören diesem Benutzer mit Rechten 0600.
+- Backups des Ordners `.flownt-bridge` wie Zugangsdaten behandeln.
+- Verdacht auf Missbrauch: das **Bambu-Konto-Passwort ändern** — damit werden alle Sitzungen,
+  auch die der Bridge, ungültig. Danach in Flownt erneut anmelden, wenn der Cloud-Verlauf weiter
+  genutzt werden soll. Die Sitzung lässt sich auch ohne Passwortwechsel loswerden: in Flownt die
+  Bambu-Anmeldung entfernen oder die Bridge entkoppeln und `bambuCloudToken` aus `config.json`
+  löschen.
 
 ### Deinstallation
 
@@ -295,6 +343,10 @@ Die Statusseite unter **http://localhost:7432** zeigt je Drucker:
   meldet die Bridge nur an Flownt.
 - die letzten Ereignisse, farblich nach Erfolg, Information und Warnung
 
+Dazu, solange etwas ansteht, die Zustellung an Flownt: wie viele Druckende-Meldungen noch
+unterwegs sind und wie viele Flownt abgelehnt hat (mit Knopf zum erneuten Senden, siehe
+[Zuverlässigkeit](#zuverlässigkeit)).
+
 Die Seite aktualisiert sich alle 8 Sekunden. Als JSON gibt es denselben Stand unter
 `http://localhost:7432/api/state` (mit Login, wenn ein Admin-Passwort gesetzt ist).
 
@@ -303,7 +355,10 @@ Die Seite aktualisiert sich alle 8 Sekunden. Als JSON gibt es denselben Stand un
 ## Zuverlässigkeit
 
 - **Outbox:** Meldungen über das Druckende werden gespeichert und so lange wiederholt, bis Flownt
-  sie angenommen hat, auch über Neustarts hinweg. Flownt erkennt doppelte Meldungen.
+  sie angenommen hat, auch über Neustarts hinweg. Flownt erkennt doppelte Meldungen. Lehnt
+  Flownt eine Meldung dauerhaft ab (z. B. Token in Flownt geändert, Drucker gelöscht), bleibt sie
+  in `outbox-rejected.json` erhalten; nach der Korrektur in Flownt schickt **„Abgelehnte
+  Meldungen erneut senden“** auf der Statusseite sie mit dem aktuellen Token noch einmal los.
 - **Druckaufträge über Neustarts:** Der Zustand eines laufenden Drucks wird gespeichert, damit
   Dauer und Zuordnung nach einem Neustart erhalten bleiben.
 - **Abgebrochene oder fehlgeschlagene Drucke** werden ohne vollen Materialabzug gemeldet; der
@@ -354,7 +409,7 @@ Sicherheit: [CAMERA.md](CAMERA.md).
 
 | Endpunkt | Wer darf ihn aufrufen |
 |---|---|
-| Oberfläche (`/`, `/setup/*`, `/pair`, `/access-codes`, `/bambu-cloud`, `/api/state` …) | Mit `FLOWNT_BRIDGE_ADMIN_PASSWORD` nur nach Login. Jeder POST braucht ein CSRF-Token und denselben Origin wie die aufgerufene Adresse (funktioniert auch über SSH-Tunnel). Gespeicherte Tokens, Access Codes und Passwörter werden nie wieder angezeigt; leere Geheimnis-Felder behalten den gespeicherten Wert |
+| Oberfläche (`/`, `/setup/*`, `/pair`, `/access-codes`, `/bambu-cloud`, `/outbox/redrive`, `/api/state` …) | Mit `FLOWNT_BRIDGE_ADMIN_PASSWORD` nur nach Login (Sperre nach Fehlversuchen, siehe Variablen-Tabelle). Jeder POST braucht ein CSRF-Token und denselben Origin wie die aufgerufene Adresse (funktioniert auch über SSH-Tunnel). Gespeicherte Tokens und Access Codes werden nie wieder angezeigt; leere Geheimnis-Felder behalten den gespeicherten Wert |
 | `GET /api/version` | Alle; CORS nur für erlaubte Origins. Liefert `{ version, command_auth }` |
 | `GET /healthz` | Dieser Rechner; von anderswo nur mit dem Admin-Passwort als Bearer-Token |
 | `GET /diagnostics.zip` | Nur dieser Rechner, nach Login |
@@ -365,12 +420,19 @@ Sicherheit: [CAMERA.md](CAMERA.md).
 **Erlaubte Origins:** `https://flownt.app`, `https://www.flownt.app`, `capacitor://localhost`,
 `https://localhost`, `http://localhost:<port>` / `http://127.0.0.1:<port>` / `http://[::1]:<port>`,
 dazu `FLOWNT_ALLOWED_ORIGINS` und die Adressen unter **Einstellungen → Weitere Flownt-Adressen**.
+An beiden Stellen sind **Platzhalter** erlaubt, z. B. `https://*-dein-team.vercel.app` für
+Vorschau-Deployments oder `https://*.example.com` für alle Subdomains: nur `https`, genau ein `*`
+direkt nach `https://`, der Rest eine Endung, die mit `.` oder `-` beginnt und einen eigenen Punkt
+enthält (`https://*.com` wird abgelehnt). Ein Origin passt, wenn er auf die Endung endet und davor
+mindestens ein Zeichen steht. Die eingebauten Standard-Origins enthalten nie Platzhalter.
 
 **Erlaubte Hostnamen (Schutz gegen DNS-Rebinding):** IP-Adressen, `localhost` und
-`*.localhost`, einteilige Namen, Namen auf `.local`, `.lan`, `.internal` und `.home.arpa`, der
-Hostname dieses Rechners und die Namen aus `FLOWNT_BRIDGE_ALLOWED_HOSTS`. Andere Hostnamen
-werden abgewiesen, auch der Hostname von `FLOWNT_PUBLIC_URL`. Ausgenommen ist `/camera/`, das per
-Token geschützt ist: nur dieser Pfad antwortet unter der öffentlichen Adresse.
+`*.localhost`, einteilige Namen, Namen auf `.local`, `.lan`, `.internal`, `.home.arpa` und
+`.fritz.box` (Namensraum von AVM-Routern, nur im LAN auflösbar), der Hostname dieses Rechners und
+die Namen aus `FLOWNT_BRIDGE_ALLOWED_HOSTS`. Andere Hostnamen werden mit 403 abgewiesen; die
+Fehlerseite nennt die passende Zeile `FLOWNT_BRIDGE_ALLOWED_HOSTS=<name>`. Abgewiesen wird auch
+der Hostname von `FLOWNT_PUBLIC_URL`. Ausgenommen ist `/camera/`, das per Token geschützt ist: nur
+dieser Pfad antwortet unter der öffentlichen Adresse.
 
 Ein Reverse Proxy oder Tunnel auf demselben Rechner (cloudflared, nginx) lässt jede
 weitergeleitete Anfrage so aussehen, als käme sie von diesem Rechner. Darüber nur `/camera/`
@@ -380,9 +442,13 @@ weiterleiten (wie in [CAMERA.md](CAMERA.md)), nie die ganze Bridge.
 
 ## Diagnose
 
-- `GET /healthz` liefert JSON ohne Geheimnisse: Version, Laufzeit, Kopplungs- und Abgleichstatus,
-  die Outbox und je Drucker Verbindung, Status, Alter des letzten Druckerstands (letzte Abfrage
-  des Adapters) und des letzten Pushs an Flownt. Beispiel auf einem Server: `curl -s http://127.0.0.1:7432/healthz | jq`.
+- `GET /healthz` liefert JSON ohne Geheimnisse (auch Zugangsdaten in Drucker-URLs sind
+  geschwärzt): Version, Laufzeit, `bind_fallback` (siehe `FLOWNT_BRIDGE_HOST`), Kopplungs- und
+  Abgleichstatus mit `link.undecryptable_secrets`, die Outbox mit `pending` und `rejected` und je
+  Drucker Verbindung, Status, Alter des letzten Druckerstands (letzte Abfrage des Adapters) und
+  des letzten Pushs an Flownt. `status` ist `degraded`, solange ein Drucker nicht verbunden ist,
+  der Abgleich fehlschlägt oder Codes nicht entschlüsselbar sind. Beispiel auf einem Server:
+  `curl -s http://127.0.0.1:7432/healthz | jq`.
 - `GET /diagnostics.zip` (unter **Einstellungen** → „Diagnosepaket herunterladen“) ist ein Support-Paket: Versionen,
   Health-Daten, die Konfiguration mit geschwärzten Geheimnissen, die letzten Ereignisse und die
   letzten Log-Zeilen.

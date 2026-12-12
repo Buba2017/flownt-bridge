@@ -20,22 +20,41 @@ import { CameraRelay } from './camera/relay.js';
 import { registerCameraRoutes } from './camera/routes.js';
 import {
   AdminAuth, CSRF_FIELD, bearerToken, hostName, hostPolicy, isLoopbackAddress, isLoopbackBind, publicHostName,
-  isSameOriginRequest, newSecret, normalizeOrigin, originPolicy, safeEqual,
+  isSameOriginRequest, newSecret, normalizeOriginEntry, originPolicy, safeEqual,
 } from './http-auth.js';
 import { createLogger } from './logger.js';
-import { buildDiagnosticsZip, healthReport } from './diagnostics.js';
+import { buildDiagnosticsZip, healthReport, knownSecrets, redactText, setBindFallback } from './diagnostics.js';
+import { getOutbox, type Outbox } from './outbox.js';
 
 const log = createLogger('server');
 const PORT = Number(process.env.FLOWNT_BRIDGE_PORT) || 7432;
 
+const LOOPBACK_HOSTS: readonly string[] = ['127.0.0.1', '::1'];
+
+export interface BindPlan {
+  hosts: string[];
+  /** FLOWNT_BRIDGE_HOST asked for network exposure without an admin password: bound to loopback instead. */
+  fallback: boolean;
+  /** The host that was ignored (only with `fallback`). */
+  ignoredHost?: string;
+}
+
 /**
  * Bind address from FLOWNT_BRIDGE_HOST. Unset = loopback only (127.0.0.1 and ::1), so
  * only this computer can reach the UI and API. LAN exposure (e.g. a Raspberry Pi
- * reached from other devices) must be enabled explicitly, e.g. FLOWNT_BRIDGE_HOST=0.0.0.0.
+ * reached from other devices) must be enabled explicitly, e.g. FLOWNT_BRIDGE_HOST=0.0.0.0,
+ * and only together with FLOWNT_BRIDGE_ADMIN_PASSWORD: without a password the setup UI
+ * (access codes, tokens, printer commands) would be open to everyone on the network, so
+ * the bridge falls back to loopback and keeps the printers running instead of either
+ * exposing the UI or refusing to start.
  */
-export function resolveBindHosts(env: NodeJS.ProcessEnv = process.env): string[] {
+export function resolveBind(env: NodeJS.ProcessEnv = process.env): BindPlan {
   const host = env.FLOWNT_BRIDGE_HOST?.trim();
-  return host ? [host] : ['127.0.0.1', '::1'];
+  if (!host) return { hosts: [...LOOPBACK_HOSTS], fallback: false };
+  if (!isLoopbackBind(host) && !env.FLOWNT_BRIDGE_ADMIN_PASSWORD?.trim()) {
+    return { hosts: [...LOOPBACK_HOSTS], fallback: true, ignoredHost: host };
+  }
+  return { hosts: [host], fallback: false };
 }
 
 // Per-process state the HTML shell needs: the CSRF token injected into every form and
@@ -73,8 +92,7 @@ interface Tr {
   printerNamePlaceholder: string; printerType: string; authToken: string;
   authTokenHint: string; prefilledFromFlownt: string; ipAddress: string; serial: string;
   serialPlaceholder: string; accessCode: string; accessCodePlaceholder: string; accessCodeHint: string;
-  printerUrl: string; apiKey: string; bambuCloud: string;
-  cloudEmail: string; cloudEmailHint: string; cloudPassword: string;
+  printerUrl: string; apiKey: string; bambuCloud: string; cloudSessionHint: string;
   save: string; cancel: string; delete: string; edit: string;
   backToStatus: string; noPrinters: string; language: string;
   printing: string; idle: string; error: string; offline: string;
@@ -88,6 +106,10 @@ interface Tr {
   changeRole: string; labelTitle: string; labelPrinterLbl: string;
   labelNone: string; labelTest: string; labelReady: string; refresh: string;
   extSpool: string; extSpoolActive: string;
+  originsTitle: string; originsHint: string; originsPattern: string; originsPlaceholder: string;
+  originsInvalid: string; saveBtn: string; diagnosticsDownload: string;
+  outboxTitle: string; outboxPending: string; outboxAwaiting: string; outboxRejected: string;
+  outboxRejectedHint: string; outboxRedrive: string; outboxRedriven: (n: number) => string;
 }
 
 const T: Record<BridgeLang, Tr> = {
@@ -112,10 +134,8 @@ const T: Record<BridgeLang, Tr> = {
     accessCodeHint: 'Alle drei Werte auf dem Druckerdisplay unter Einstellungen → Netzwerk.',
     printerUrl: 'Drucker-URL',
     apiKey: 'API-Key (optional)',
-    bambuCloud: 'Bambu Cloud (optional)',
-    cloudEmail: 'Bambu Cloud E-Mail',
-    cloudEmailHint: 'Optional — liest Filamentgewicht automatisch nach Druckende aus der Bambu Cloud.',
-    cloudPassword: 'Bambu Cloud Passwort',
+    bambuCloud: 'Bambu Cloud',
+    cloudSessionHint: 'Der Cloud-Auftragsverlauf (Materialverbrauch bei nicht lesbarer Druckdatei) kommt über die Kopplung aus Flownt: dort unter „Drucker & Geräte“ → „Mit Bambu Lab anmelden“. Hier werden keine Bambu-Zugangsdaten mehr eingetragen oder gespeichert.',
     save: 'Speichern & Verbinden',
     cancel: 'Abbrechen',
     delete: 'Löschen',
@@ -160,6 +180,20 @@ const T: Record<BridgeLang, Tr> = {
     refresh: 'Aktualisieren',
     extSpool: 'Externe Spule',
     extSpoolActive: 'Aktiv — Filamentverbrauch wird der externen Spule zugeordnet.',
+    originsTitle: 'Weitere Flownt-Adressen',
+    originsHint: 'flownt.app ist immer erlaubt. Nutzt du eine eigene Flownt-Instanz im Browser (z. B. https://flownt.example.com), trage ihre Adresse hier ein — eine pro Zeile. Andere Webseiten können die Bridge nicht ansprechen.',
+    originsPattern: 'Platzhalter: genau ein * direkt nach https://, z. B. https://*-dein-team.vercel.app für Vorschau-Deployments oder https://*.example.com für alle Subdomains. Nur https; ein Platzhalter für eine ganze Endung (https://*.com) wird abgelehnt.',
+    originsPlaceholder: 'https://flownt.example.com\nhttps://*-dein-team.vercel.app',
+    originsInvalid: 'Ungültige Adresse',
+    saveBtn: 'Speichern',
+    diagnosticsDownload: 'Diagnosepaket herunterladen (ohne Tokens & Codes)',
+    outboxTitle: 'Meldungen an Flownt',
+    outboxPending: 'in Zustellung',
+    outboxAwaiting: 'davon warten auf Materialdaten',
+    outboxRejected: 'von Flownt abgelehnt',
+    outboxRejectedHint: 'Flownt hat diese Druckende-Meldungen dauerhaft abgelehnt (z. B. Token geändert, Drucker in Flownt gelöscht). Sie bleiben in der Bridge. Nach der Korrektur in Flownt erneut senden — gesendet wird mit dem aktuellen Token.',
+    outboxRedrive: 'Abgelehnte Meldungen erneut senden',
+    outboxRedriven: (n: number) => n === 1 ? '1 Meldung wird erneut gesendet.' : `${n} Meldungen werden erneut gesendet.`,
   },
   en: {
     bridge: 'Flownt Bridge',
@@ -182,10 +216,8 @@ const T: Record<BridgeLang, Tr> = {
     accessCodeHint: 'Find all three values on the printer display under Settings → Network.',
     printerUrl: 'Printer URL',
     apiKey: 'API Key (optional)',
-    bambuCloud: 'Bambu Cloud (optional)',
-    cloudEmail: 'Bambu Cloud Email',
-    cloudEmailHint: 'Optional — reads filament weight automatically from Bambu Cloud after each print.',
-    cloudPassword: 'Bambu Cloud Password',
+    bambuCloud: 'Bambu Cloud',
+    cloudSessionHint: 'The cloud task history (material usage when the print file is unreadable) comes from Flownt through the pairing: "Printers & Devices" → "Sign in with Bambu Lab" there. No Bambu credentials are entered or stored here any more.',
     save: 'Save & Connect',
     cancel: 'Cancel',
     delete: 'Delete',
@@ -230,6 +262,20 @@ const T: Record<BridgeLang, Tr> = {
     refresh: 'Refresh',
     extSpool: 'External spool',
     extSpoolActive: 'Active — filament usage will be booked to the external spool.',
+    originsTitle: 'Additional Flownt addresses',
+    originsHint: 'flownt.app is always allowed. If you use your own Flownt instance in the browser (e.g. https://flownt.example.com), enter its address here — one per line. Other websites cannot talk to the bridge.',
+    originsPattern: 'Placeholder: exactly one * right after https://, e.g. https://*-your-team.vercel.app for preview deployments or https://*.example.com for all subdomains. https only; a placeholder for a whole ending (https://*.com) is refused.',
+    originsPlaceholder: 'https://flownt.example.com\nhttps://*-your-team.vercel.app',
+    originsInvalid: 'Invalid address',
+    saveBtn: 'Save',
+    diagnosticsDownload: 'Download diagnostics (no tokens or codes)',
+    outboxTitle: 'Reports to Flownt',
+    outboxPending: 'being delivered',
+    outboxAwaiting: 'of them waiting for material data',
+    outboxRejected: 'rejected by Flownt',
+    outboxRejectedHint: 'Flownt rejected these job-end reports for good (e.g. token changed, printer deleted in Flownt). They are kept in the bridge. After fixing the cause in Flownt, send them again — they go out with the current token.',
+    outboxRedrive: 'Resend rejected reports',
+    outboxRedriven: (n: number) => n === 1 ? '1 report is being resent.' : `${n} reports are being resent.`,
   },
 } as const;
 
@@ -271,6 +317,7 @@ const TA = {
     linkedAs: (n: string) => `Mit Flownt gekoppelt als „${n}"`,
     lastSync: 'letzter Abgleich',
     alreadyPaired: (n: string) => `Diese Bridge ist bereits mit Flownt gekoppelt („${n}"). Das ist nur nötig, wenn sie in Flownt entfernt wurde — ein neuer Code ersetzt die Kopplung, Drucker und Access Codes bleiben erhalten.`,
+    undecryptable: (n: number) => `${n === 1 ? 'Ein Zugangscode konnte' : `${n} Zugangscodes konnten`} nicht entschlüsselt werden — Bridge in Flownt neu koppeln. Flownt hat sie für einen anderen Schlüssel dieser Bridge verschlüsselt (z. B. nach einer Neuinstallation); sie bleiben in Flownt erhalten, bis die Bridge sie lesen kann.`,
   },
   en: {
     missing: 'Access code missing',
@@ -308,6 +355,7 @@ const TA = {
     linkedAs: (n: string) => `Paired with Flownt as "${n}"`,
     lastSync: 'last sync',
     alreadyPaired: (n: string) => `This bridge is already paired with Flownt ("${n}"). Pairing again is only needed if it was removed in Flownt — a new code replaces the pairing, printers and access codes are kept.`,
+    undecryptable: (n: number) => `${n === 1 ? 'An access code' : `${n} access codes`} could not be decrypted — pair the bridge again in Flownt. Flownt encrypted them for a different key of this bridge (e.g. after a reinstall); they stay in Flownt until the bridge can read them.`,
   },
 } as const;
 function ta() { return TA[getLang()]; }
@@ -315,19 +363,22 @@ function ta() { return TA[getLang()]; }
 // Pairing state: prompt to pair, or show which Flownt bridge this is.
 function linkBanner(): string {
   const a = ta();
-  const { link, lastSyncAt, lastSyncError, pendingRemoval } = linkStatus();
+  const { link, lastSyncAt, lastSyncError, pendingRemoval, undecryptableSecrets } = linkStatus();
   if (!link) {
     return `<div class="card card-sm" style="margin-bottom:1rem;">
       <div style="font-weight:700;margin-bottom:0.35rem;">🔗 ${a.pairBanner}</div>
       <a href="/pair" class="btn">${a.pairTitle}</a></div>`;
   }
+  const unreadable = undecryptableSecrets > 0
+    ? `<div class="err-banner" style="max-width:960px;width:100%;">🔑 ${escAttr(a.undecryptable(undecryptableSecrets))} <a href="/pair" style="color:inherit;">${a.pairTitle} →</a></div>`
+    : '';
   const when = lastSyncAt ? lastSyncAt.toLocaleTimeString(getLang() === 'de' ? 'de-DE' : 'en-GB') : '–';
   const held = pendingRemoval
     ? `<div class="err-banner" style="max-width:960px;width:100%;">⚠ ${getLang() === 'de'
       ? `Flownt meldet ${pendingRemoval.printerIds.length} Drucker als entfernt. Zum Schutz vor Fehlern bleiben sie erhalten, bis sich das über mehrere Abgleiche (≥ 5 min) bestätigt.`
       : `Flownt reports ${pendingRemoval.printerIds.length} printers as removed. To guard against errors they are kept until repeated syncs (≥ 5 min) confirm it.`}</div>`
     : '';
-  return `<p class="hint" style="margin:0 0 1rem;">🔗 ${escAttr(a.linkedAs(link.name))} · ${a.lastSync}: ${when}${lastSyncError ? ` · ⚠ ${escAttr(lastSyncError)}` : ''}</p>${held}`;
+  return `<p class="hint" style="margin:0 0 1rem;">🔗 ${escAttr(a.linkedAs(link.name))} · ${a.lastSync}: ${when}${lastSyncError ? ` · ⚠ ${escAttr(lastSyncError)}` : ''}</p>${unreadable}${held}`;
 }
 
 function pairPage(error?: string): string {
@@ -363,6 +414,21 @@ function accessCodeBanner(printers: PrinterConfig[]): string {
 
 function getLang(): BridgeLang { return loadMultiConfig().language; }
 function tr(): Tr { return T[getLang()]; }
+
+// Delivery queue to Flownt on the status page: shown while something is pending or was
+// rejected; rejected reports can be re-queued (POST /outbox/redrive).
+function outboxCard(outbox: Outbox, redriven?: number): string {
+  const t = tr();
+  const s = outbox.stats();
+  const done = redriven ? `<div class="ok-banner">${t.outboxRedriven(redriven)}</div>` : '';
+  if (!s.pending && !s.rejected) return done;
+  return `${done}<div class="card card-sm" style="margin-bottom:1rem;${s.rejected ? 'border-color:#ef444460;' : ''}">
+    <div style="font-weight:700;margin-bottom:0.35rem;">📨 ${t.outboxTitle}</div>
+    <div class="info-row">${s.pending} ${t.outboxPending}${s.awaitingMaterial ? ` (${s.awaitingMaterial} ${t.outboxAwaiting})` : ''} · ${s.rejected} ${t.outboxRejected}</div>
+    ${s.rejected ? `<p class="hint" style="margin:0.75rem 0;">${t.outboxRejectedHint}</p>
+    <form method="POST" action="/outbox/redrive"><button type="submit" class="btn">${t.outboxRedrive}</button></form>` : ''}
+  </div>`;
+}
 
 // ── HTML shell ─────────────────────────────────────────────────────────────────
 
@@ -438,7 +504,7 @@ function html(title: string, rawBody: string, autoRefresh = false): string {
 </head>
 <body>
 ${body}
-${autoRefresh ? '<script>setTimeout(() => location.reload(), 8000);</script>' : ''}
+${autoRefresh ? '<script>setTimeout(() => location.replace(location.pathname), 8000);</script>' : ''}
 </body>
 </html>`;
 }
@@ -543,7 +609,7 @@ function statusDot(state: PrinterBridgeState | undefined): string {
     : status === 'error' ? 'red' : 'gray';
 }
 
-function statusPage(): string {
+function statusPage(outbox: Outbox, redriven?: number): string {
   const cfg = loadMultiConfig();
   const t = tr();
 
@@ -675,6 +741,7 @@ function statusPage(): string {
 </div>
 ${linkBanner()}
 ${accessCodeBanner(cfg.printers)}
+${outboxCard(outbox, redriven)}
 <div class="printer-grid">${cards}</div>`, true);
 }
 
@@ -728,19 +795,18 @@ ${originsCard(cfg.allowedOrigins ?? [])}`);
 // Extra Flownt web addresses (e.g. a self-hosted instance) that may use label printing,
 // printer commands and the camera through this bridge.
 function originsCard(origins: string[], error?: string): string {
-  const de = getLang() === 'de';
+  const t = tr();
   return `<div class="card card-sm">
-  <h1>${de ? 'Weitere Flownt-Adressen' : 'Additional Flownt addresses'}</h1>
-  <p class="hint">${de
-    ? 'flownt.app ist immer erlaubt. Nutzt du eine eigene Flownt-Instanz im Browser (z. B. https://flownt.example.com), trage ihre Adresse hier ein — eine pro Zeile. Andere Webseiten können die Bridge nicht ansprechen.'
-    : 'flownt.app is always allowed. If you use your own Flownt instance in the browser (e.g. https://flownt.example.com), enter its address here — one per line. Other websites cannot talk to the bridge.'}</p>
+  <h1>${t.originsTitle}</h1>
+  <p class="hint">${t.originsHint}</p>
+  <p class="hint">${t.originsPattern}</p>
   ${error ? `<div class="err-banner">${escAttr(error)}</div>` : ''}
   <form method="POST" action="/settings/origins">
-    <textarea name="origins" rows="3" style="width:100%;background:#111;border:1px solid #333;border-radius:8px;padding:0.625rem 0.875rem;color:#e5e5e5;font-size:0.85rem;margin-bottom:0.75rem;" placeholder="https://flownt.example.com">${escAttr(origins.join('\n'))}</textarea>
-    <button class="btn btn-full" type="submit">${de ? 'Speichern' : 'Save'}</button>
+    <textarea name="origins" rows="3" style="width:100%;background:#111;border:1px solid #333;border-radius:8px;padding:0.625rem 0.875rem;color:#e5e5e5;font-size:0.85rem;margin-bottom:0.75rem;" placeholder="${escAttr(t.originsPlaceholder)}">${escAttr(origins.join('\n'))}</textarea>
+    <button class="btn btn-full" type="submit">${t.saveBtn}</button>
   </form>
   <hr class="sep"/>
-  <a href="/diagnostics.zip" class="btn btn-ghost btn-full">${de ? 'Diagnosepaket herunterladen (ohne Tokens & Codes)' : 'Download diagnostics (no tokens or codes)'}</a>
+  <a href="/diagnostics.zip" class="btn btn-ghost btn-full">${t.diagnosticsDownload}</a>
 </div>`;
 }
 
@@ -851,11 +917,7 @@ function printerFormPage(printer?: PrinterConfig, error?: string, prefill?: Form
       <p class="hint">${t === T.de ? 'Die Kamera startet nur beim Ansehen in Flownt. Für RTSP wird FFmpeg auf diesem Computer benötigt. Am Drucker ggf. LAN-Liveview aktivieren; Bambu Cloud kann verbunden bleiben.' : 'The camera starts only while viewing in Flownt. RTSP requires FFmpeg on this computer. Enable LAN Liveview on the printer if needed; Bambu Cloud can stay connected.'}</p>
       <hr class="sep"/>
       <div class="section-label" style="margin-bottom:0.625rem;">${t.bambuCloud}</div>
-      <label>${t.cloudEmail}</label>
-      <input name="bambuCloudEmail" type="email" placeholder="email@example.com" value="${escAttr(printer?.bambuCloudEmail ?? '')}"/>
-      <label>${t.cloudPassword}</label>
-      <input name="bambuCloudPassword" type="password" autocomplete="off" placeholder="${ph(printer?.bambuCloudPassword, '')}" value=""/>
-      <p class="hint">${t.cloudEmailHint}</p>
+      <p class="hint" style="margin-top:0;">${t.cloudSessionHint}</p>
     </div>
 
     <div id="adapter-moonraker">
@@ -900,7 +962,7 @@ export function parseForm(
   existing?: PrinterConfig,
 ): { cfg: PrinterConfig | null; error?: string } {
   const t = tr();
-  const { name, adapterType, bambuUrl, bambuSerial, moonrakerUrl, prusaUrl, bambuCloudEmail, shellyUrl, cameraTransport } = body;
+  const { name, adapterType, bambuUrl, bambuSerial, moonrakerUrl, prusaUrl, shellyUrl, cameraTransport } = body;
   // Secret fields are rendered empty; an empty submission keeps the stored value
   // (only for the same adapter type, so a key never moves to another printer type).
   const keep = (submitted: string | undefined, type: PrinterConfig['adapterType']) =>
@@ -909,8 +971,6 @@ export function parseForm(
   const bambuCode = keep(body.bambuCode, 'bambu');
   const moonrakerKey = keep(body.moonrakerKey, 'moonraker');
   const prusaKey = keep(body.prusaKey, 'prusa');
-  const sameCloudAccount = !!existing?.bambuCloudEmail && existing.bambuCloudEmail === bambuCloudEmail?.trim();
-  const bambuCloudPassword = body.bambuCloudPassword?.trim() || (sameCloudAccount ? existing?.bambuCloudPassword ?? '' : '');
   if (!name?.trim())   return { cfg: null, error: t.nameRequired };
   if (!token?.trim())  return { cfg: null, error: t.tokenRequired };
   // Der Flownt-Auth-Token ist eine UUID (DB-Spalte uuid). Das Passwortfeld ist blind —
@@ -938,8 +998,6 @@ export function parseForm(
       adapterSerial:     isBambu ? bambuSerial.trim() : '',
       pollingIntervalMs: existing?.pollingIntervalMs ?? 30_000,
       ...(isBambu ? { cameraTransport: cameraTransport === 'jpeg' || cameraTransport === 'rtsp' ? cameraTransport : 'auto' as const } : {}),
-      ...(isBambu && bambuCloudEmail?.trim()    ? { bambuCloudEmail:    bambuCloudEmail.trim()    } : {}),
-      ...(isBambu && bambuCloudPassword?.trim() ? { bambuCloudPassword: bambuCloudPassword.trim() } : {}),
       ...(shellyUrl?.trim() ? { smartPlugType: 'shelly' as const, smartPlugUrl: shellyUrl.trim() } : {}),
       // Editing a printer assigned in Flownt keeps that link, and the Bambu Cloud session
       // Flownt delivered (not part of the form).
@@ -1088,8 +1146,12 @@ export interface AppOptions {
   /** Setup-UI password (FLOWNT_BRIDGE_ADMIN_PASSWORD); unset = no login. */
   adminPassword?: string;
   port?: number;
+  /** FLOWNT_BRIDGE_HOST was ignored for lack of a password (shown in /healthz as bind_fallback). */
+  bindFallback?: boolean;
   /** Override for tests; defaults to the camera relay used in production. */
   cameraRelay?: CameraRelay;
+  /** Override for tests; defaults to the bridge's shared outbox. */
+  outbox?: Outbox;
 }
 
 /** The local printer whose Flownt token matches (constant-time), if any. */
@@ -1115,20 +1177,25 @@ export function createApp(callbacks: ServerCallbacks, options: AppOptions = {}) 
     options.adminPassword || undefined, options.port ?? PORT, undefined, t => !!printerByToken(t),
   );
   adminEnabled = admin.enabled;
+  setBindFallback(!!options.bindFallback);
   csrfToken = newSecret();
   const isAllowedOrigin = originPolicy(() => loadMultiConfig().allowedOrigins ?? []);
   const isAllowedHost = hostPolicy();
   const cameraRelay = options.cameraRelay ?? new CameraRelay();
+  const outbox = options.outbox ?? getOutbox();
 
   // DNS-rebinding defence: a page on an attacker's domain that resolves to this machine
   // must not be able to read the UI. The camera is exempt: it is token-protected and may
   // be served through a tunnel under a public name.
   app.use((req, res, next) => {
     if (req.path.startsWith('/camera/') || isAllowedHost(req.headers.host)) return next();
+    const name = hostName(req.headers.host);
     log.warn(`Rejected request for unknown host "${req.headers.host ?? ''}" (${req.method} ${req.path})`);
-    res.status(403).type('text/plain').send(req.headers.host && hostName(req.headers.host) === publicHostName()
+    // The exact line to put in the environment; only a plain host name is echoed back.
+    const suggestion = name && /^[a-z0-9.-]+$/.test(name) ? `FLOWNT_BRIDGE_ALLOWED_HOSTS=${name}` : 'FLOWNT_BRIDGE_ALLOWED_HOSTS=<name>';
+    res.status(403).type('text/plain').send(name && name === publicHostName()
       ? 'Under FLOWNT_PUBLIC_URL the bridge serves /camera/ only. Forward only /camera/ through the tunnel.'
-      : 'Host not allowed. If you reach the bridge under this name on purpose, add it to FLOWNT_BRIDGE_ALLOWED_HOSTS.');
+      : `Host not allowed. If you reach the bridge under this name on purpose, set ${suggestion} (comma-separated for several names) and restart the bridge.`);
   });
 
   app.use(express.urlencoded({ extended: true, limit: '200kb' }));
@@ -1287,7 +1354,10 @@ export function createApp(callbacks: ServerCallbacks, options: AppOptions = {}) 
     if (!isLoopbackAddress(req.socket.remoteAddress) && !(admin.enabled && admin.check(req))) {
       return res.status(403).json({ error: 'forbidden', hint: 'Only from this computer, or with FLOWNT_BRIDGE_ADMIN_PASSWORD as Bearer token.' });
     }
-    res.json(await healthReport(printerStates));
+    // Free-text fields (printers[].error, sync errors) can quote URLs with credentials or
+    // tokens: scrub the whole document like the diagnostics bundle.
+    const report = JSON.stringify(await healthReport(printerStates));
+    res.type('application/json').send(redactText(report, knownSecrets(loadMultiConfig())));
   });
 
   // ── Setup UI: headers, optional login, CSRF ─────────────────────────────────
@@ -1395,16 +1465,17 @@ export function createApp(callbacks: ServerCallbacks, options: AppOptions = {}) 
   });
 
   // ── Allowed origins ─────────────────────────────────────────────────────────
+  // Exact origins or placeholders (https://*<suffix>), see normalizeOriginEntry.
 
   app.post('/settings/origins', (req, res) => {
     const lines = String((req.body as { origins?: string }).origins ?? '').split(/[\s,]+/).filter(Boolean);
     const origins: string[] = [];
     for (const line of lines) {
-      const o = normalizeOrigin(line);
+      const o = normalizeOriginEntry(line);
       if (!o) {
         return res.status(400).send(html(tr().settings, `<div class="topbar"><span class="logo">⬡ ${tr().bridge}</span>
           <div class="topbar-right"><a href="/setup" class="btn btn-ghost">${tr().cancel}</a></div></div>
-          ${originsCard(lines, `${getLang() === 'de' ? 'Ungültige Adresse' : 'Invalid address'}: ${line}`)}`));
+          ${originsCard(lines, `${tr().originsInvalid}: ${line}`)}`));
       }
       if (!origins.includes(o)) origins.push(o);
     }
@@ -1417,17 +1488,34 @@ export function createApp(callbacks: ServerCallbacks, options: AppOptions = {}) 
 
   // ── Pages ───────────────────────────────────────────────────────────────────
 
-  app.get('/', (_req, res) => {
+  app.get('/', (req, res) => {
     const cfg = loadMultiConfig();
+    const redriven = Number(req.query.redriven) || undefined;
     // Role not chosen yet: existing installs with printers (e.g. a Pi) keep the status
     // page; fresh installs without printers go to the role choice.
     if (!cfg.role) {
-      if (cfg.printers.length > 0) return res.send(statusPage());
+      if (cfg.printers.length > 0) return res.send(statusPage(outbox, redriven));
       return res.redirect('/role');
     }
     if (cfg.role === 'label') return res.redirect('/label');
     if (cfg.printers.length === 0) return res.redirect('/setup');
-    res.send(statusPage());
+    res.send(statusPage(outbox, redriven));
+  });
+
+  // ── Outbox: re-queue rejected job events ────────────────────────────────────
+  app.post('/outbox/redrive', (req, res) => {
+    let n = 0;
+    try {
+      n = outbox.redrive();
+    } catch (e) {
+      log.error('Re-queueing rejected job events failed:', e);
+      return res.status(500).type('text/plain').send('Re-queueing failed — see the bridge log.');
+    }
+    if (n) {
+      log.info(`${n} rejected job event(s) re-queued from the setup UI (${req.socket.remoteAddress ?? ''})`);
+      outbox.flush().catch(e => log.warn('Outbox flush after re-queue failed:', (e as Error)?.message ?? e));
+    }
+    res.redirect(n ? `/?redriven=${n}` : '/');
   });
 
   // ── Role choice ─────────────────────────────────────────────────────────────
@@ -1604,16 +1692,20 @@ export function createApp(callbacks: ServerCallbacks, options: AppOptions = {}) 
 }
 
 export function startServer(callbacks: ServerCallbacks): void {
-  const hosts = resolveBindHosts();
-  const adminPassword = process.env.FLOWNT_BRIDGE_ADMIN_PASSWORD || undefined;
-  const { app, cameraRelay } = createApp(callbacks, { adminPassword, port: PORT });
+  const bind = resolveBind();
+  const { hosts } = bind;
+  const adminPassword = process.env.FLOWNT_BRIDGE_ADMIN_PASSWORD?.trim() || undefined;
+  const { app, cameraRelay } = createApp(callbacks, { adminPassword, port: PORT, bindFallback: bind.fallback });
 
+  if (bind.fallback) {
+    log.error(`FLOWNT_BRIDGE_HOST=${bind.ignoredHost} ignoriert: kein FLOWNT_BRIDGE_ADMIN_PASSWORD gesetzt. `
+      + 'Die Oberfläche ist nur auf diesem Rechner erreichbar (127.0.0.1); die Drucker laufen weiter. '
+      + 'Für den Zugriff aus dem Netzwerk FLOWNT_BRIDGE_ADMIN_PASSWORD setzen und die Bridge neu starten, '
+      + 'oder per SSH-Tunnel auf localhost:' + PORT + ' zugreifen.');
+  }
   const exposed = hosts.filter(h => !isLoopbackBind(h));
   if (exposed.length) {
-    log.warn(`Web UI and API are reachable from the network (FLOWNT_BRIDGE_HOST=${exposed.join(',')}). `
-      + (adminPassword
-        ? 'The setup UI requires the admin password.'
-        : 'The setup UI has NO password — set FLOWNT_BRIDGE_ADMIN_PASSWORD, or bind to 127.0.0.1 and use an SSH tunnel.'));
+    log.warn(`Web UI and API are reachable from the network (FLOWNT_BRIDGE_HOST=${exposed.join(',')}). The setup UI requires the admin password.`);
   }
 
   const servers = hosts.map((host, i) => {
@@ -1623,7 +1715,7 @@ export function startServer(callbacks: ServerCallbacks): void {
     });
     server.on('error', (e: NodeJS.ErrnoException) => {
       // The extra IPv6 loopback listener is optional (IPv6 may be disabled).
-      if (i > 0 && !process.env.FLOWNT_BRIDGE_HOST) {
+      if (i > 0 && hosts.length === LOOPBACK_HOSTS.length) {
         log.debug(`Optional listener on ${host} not available: ${e.code ?? e.message}`);
         return;
       }

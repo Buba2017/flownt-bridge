@@ -29,16 +29,30 @@ let lastSyncAt: Date | null = null;
 let lastSyncError: string | null = null;
 let ackQueue: string[] = [];
 const removalGuard = new RemovalGuard();
+// Secrets Flownt keeps delivering that this bridge cannot decrypt (typically: the bridge
+// key pair was regenerated, so they were encrypted for another key). They are never
+// acknowledged, because an ack makes Flownt delete the secret for good. Re-pairing in
+// Flownt hands over the new public key and clears this; until then the setup UI and
+// /healthz show the count. Each id is logged once, not every 30 s.
+let undecryptable = new Set<string>();
 
 export function linkStatus(): {
   link: NonNullable<ReturnType<typeof loadMultiConfig>['link']> | null;
   lastSyncAt: Date | null; lastSyncError: string | null; pendingRemoval: PendingRemoval | null;
+  /** Secrets from the last sync that could not be decrypted (0 = all fine). */
+  undecryptableSecrets: number;
 } {
-  return { link: loadMultiConfig().link ?? null, lastSyncAt, lastSyncError, pendingRemoval: removalGuard.status() };
+  return {
+    link: loadMultiConfig().link ?? null, lastSyncAt, lastSyncError, pendingRemoval: removalGuard.status(),
+    undecryptableSecrets: undecryptable.size,
+  };
 }
 
 /** Test hook: forget the pending mass-removal state. */
 export function resetRemovalGuard(): void { removalGuard.reset(); }
+
+/** Secret ids waiting to be acknowledged on the next sync (diagnostics / tests). */
+export function pendingAcks(): readonly string[] { return ackQueue; }
 
 async function post<T>(body: unknown): Promise<T> {
   const res = await fetch(`${FLOWNT_EDGE_URL}/bridge-sync`, {
@@ -168,12 +182,27 @@ export function reconcile(res: BridgeSyncResponse, cb: LinkCallbacks, guard: Rem
 
   // Delivered secrets → local config; acknowledged on the next sync. A code for a
   // printer this bridge does not have (yet) is parked like a removed printer's code.
+  // A secret that cannot be decrypted is NOT acknowledged (Flownt would delete it and
+  // the printer would never get its code); it is counted instead, see `undecryptable`.
+  const failed = new Set<string>();
   for (const s of res.secrets) {
     const local = cfg.printers.find(p => p.flowntPrinterId === s.printer_id);
+    let plain: string;
+    try {
+      plain = decryptSecret(s.ciphertext);
+    } catch (e) {
+      failed.add(s.id);
+      if (!undecryptable.has(s.id)) {
+        log.error(`Secret ${s.id} (${s.kind}) nicht entschlüsselbar: ${(e as Error).message} — `
+          + 'Es wurde für einen anderen Bridge-Schlüssel verschlüsselt (z. B. neu erzeugte bridge-key.pem). '
+          + 'Bridge in Flownt neu koppeln; das Secret wird nicht bestätigt.');
+      }
+      continue;
+    }
     if (s.kind === 'bambu_cloud_token') {
       // Cloud session for the task history (material of jobs whose file is unreadable).
       try {
-        const token = parseCloudToken(decryptSecret(s.ciphertext));
+        const token = parseCloudToken(plain);
         // Saved only: the printer connection does not depend on it (the material lookup
         // reads the current config), so no reconnect of the printer.
         if (local && token && JSON.stringify(local.bambuCloudToken) !== JSON.stringify(token)) {
@@ -181,25 +210,23 @@ export function reconcile(res: BridgeSyncResponse, cb: LinkCallbacks, guard: Rem
           dirty = true;
         }
       } catch (e) {
-        log.error(`Secret ${s.id} nicht entschlüsselbar: ${(e as Error).message}`);
+        // Decrypted but not the expected JSON: acknowledging is right, re-delivery would not help.
+        log.error(`Secret ${s.id} (${s.kind}) unbrauchbar: ${(e as Error).message}`);
       }
       acks.push(s.id);
       continue;
     }
-    try {
-      const code = decryptSecret(s.ciphertext).trim();
-      if (local && code && local.adapterApiKey !== code) {
-        local.adapterApiKey = code;
-        if (!added.includes(local) && !updated.includes(local)) updated.push(local);
-      } else if (!local && code) {
-        addTombstone(cfg, { flowntPrinterId: s.printer_id, adapterApiKey: code });
-        dirty = true;
-      }
-    } catch (e) {
-      log.error(`Secret ${s.id} nicht entschlüsselbar: ${(e as Error).message}`);
+    const code = plain.trim();
+    if (local && code && local.adapterApiKey !== code) {
+      local.adapterApiKey = code;
+      if (!added.includes(local) && !updated.includes(local)) updated.push(local);
+    } else if (!local && code) {
+      addTombstone(cfg, { flowntPrinterId: s.printer_id, adapterApiKey: code });
+      dirty = true;
     }
     acks.push(s.id);
   }
+  undecryptable = failed;
 
   // Printers still without a code get a parked one back (re-added after a removal).
   let restored = 0;

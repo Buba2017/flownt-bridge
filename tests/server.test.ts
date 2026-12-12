@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,6 +16,9 @@ delete process.env.FLOWNT_CAMERA_ORIGINS;
 
 const T1 = '11111111-1111-4111-8111-111111111111';
 const T2 = '22222222-2222-4222-8222-222222222222';
+const T3 = '44444444-4444-4444-8444-444444444444';
+const URL_PW = 'SuperSecretPw';
+const PLUG_PW = 'Plug%40Secret';
 const ACCESS_CODE = 'ac0de123';
 const CLOUD_PW = 'cloud-secret-pw';
 const MOON_KEY = 'moonraker-api-key-xyz';
@@ -31,10 +34,13 @@ writeFileSync(join(home, '.flownt-bridge', 'config.json'), JSON.stringify({
       bambuCloudToken: { accessToken: CLOUD_ACCESS, refreshToken: CLOUD_REFRESH }, flowntPrinterId: 'f1', managed: true },
     { id: 'p2', name: 'Voron', flowntAuthToken: T2, adapterType: 'moonraker', adapterUrl: 'http://10.0.0.6',
       adapterApiKey: MOON_KEY, adapterSerial: '', pollingIntervalMs: 30000, flowntPrinterId: 'f2', managed: true },
+    // Credentials inside URLs (Moonraker behind basic auth, Shelly with a password).
+    { id: 'p3', name: 'Ender', flowntAuthToken: T3, adapterType: 'moonraker', adapterUrl: `http://admin:${URL_PW}@10.0.0.7`,
+      adapterApiKey: '', adapterSerial: '', pollingIntervalMs: 30000, smartPlugType: 'shelly', smartPlugUrl: `http://admin:${PLUG_PW}@10.0.0.8/` },
   ],
 }));
 
-const { createApp, printerStates } = await import('../src/server.js');
+const { createApp, printerStates, resolveBind } = await import('../src/server.js');
 const { loadMultiConfig, saveMultiConfig } = await import('../src/config.js');
 
 const sent: Array<{ printer: string; cmd: unknown }> = [];
@@ -44,6 +50,7 @@ for (const id of ['p1', 'p2']) {
     adapter: { getSnapshot: async () => ({ status: 'idle' }), sendCommand: async (cmd) => { sent.push({ printer: id, cmd }); } },
   });
 }
+printerStates.set('p3', { snapshot: null, lastPushAt: null, running: true, error: `connect ECONNREFUSED http://admin:${URL_PW}@10.0.0.7/printer/info`, adapter: null });
 const updates: string[] = [];
 const callbacks = {
   onAdd: () => {}, onUpdate: (c: { id: string }) => { updates.push(c.id); }, onDelete: () => {},
@@ -166,19 +173,23 @@ test('setup pages never contain stored secrets, and empty secret fields keep the
     const page = await (await fetch(`${base}/setup/${id}`)).text();
     for (const secret of [T1, T2, ACCESS_CODE, CLOUD_PW, MOON_KEY, CLOUD_ACCESS, CLOUD_REFRESH]) assert.ok(!page.includes(secret), `${id} page leaks ${secret}`);
     assert.ok(page.includes('••••'));
+    assert.ok(!page.includes('name="bambuCloudPassword"') && !page.includes('name="bambuCloudEmail"'), 'no legacy cloud login fields');
   }
   const page = await (await fetch(`${base}/setup/p1`)).text();
   assert.equal(page.match(/X-Frame-Options/), null); // header, not markup
   const res = await fetch(`${base}/setup/p1`, form({
     _csrf: csrfFrom(page), name: 'X1C renamed', token: '', adapterType: 'bambu', bambuUrl: '10.0.0.5',
-    bambuSerial: '00M000', bambuCode: '', bambuCloudEmail: 'a@b.c', bambuCloudPassword: '',
+    bambuSerial: '00M000', bambuCode: '', bambuCloudEmail: 'a@b.c', bambuCloudPassword: 'posted-anyway',
   }));
   assert.equal(res.status, 302);
   const p1 = loadMultiConfig().printers.find(p => p.id === 'p1')!;
   assert.equal(p1.name, 'X1C renamed');
   assert.equal(p1.flowntAuthToken, T1);
   assert.equal(p1.adapterApiKey, ACCESS_CODE);
-  assert.equal(p1.bambuCloudPassword, CLOUD_PW);
+  // The legacy login from the fixture is gone, and posted fields are ignored.
+  assert.equal(p1.bambuCloudPassword, undefined);
+  assert.equal(p1.bambuCloudEmail, undefined);
+  assert.ok(!readFileSync(join(home, '.flownt-bridge', 'config.json'), 'utf-8').includes(CLOUD_PW));
   assert.equal(p1.flowntPrinterId, 'f1');
   assert.equal(p1.managed, true);
   assert.deepEqual(p1.bambuCloudToken, { accessToken: CLOUD_ACCESS, refreshToken: CLOUD_REFRESH });
@@ -190,20 +201,29 @@ test('setup UI sends anti-framing headers', async () => {
   assert.equal(res.headers.get('cache-control'), 'no-store');
 });
 
-function rawGet(path: string, host: string): Promise<number> {
+function rawGetFull(path: string, host: string): Promise<{ status: number; body: string }> {
   const url = new URL(base);
   return new Promise((resolve, reject) => {
-    const req = httpRequest({ hostname: url.hostname, port: url.port, path, headers: { Host: host } }, res => { res.resume(); resolve(res.statusCode ?? 0); });
+    const req = httpRequest({ hostname: url.hostname, port: url.port, path, headers: { Host: host } }, res => {
+      let body = '';
+      res.on('data', (c: Buffer) => { body += c.toString(); });
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, body }));
+    });
     req.on('error', reject);
     req.end();
   });
 }
+const rawGet = (path: string, host: string) => rawGetFull(path, host).then(r => r.status);
 
 test('DNS-rebinding hosts are refused, local names accepted', async () => {
-  assert.equal(await rawGet('/setup', 'attacker.example.com:7432'), 403);
+  const refused = await rawGetFull('/setup', 'attacker.example.com:7432');
+  assert.equal(refused.status, 403);
+  assert.match(refused.body, /FLOWNT_BRIDGE_ALLOWED_HOSTS=attacker\.example\.com/, 'the 403 names the exact setting');
   assert.equal(await rawGet('/setup', 'localhost:7432'), 200);
   assert.equal(await rawGet('/setup', '192.168.1.20:7432'), 200);
   assert.equal(await rawGet('/setup', 'raspberrypi.local:7432'), 200);
+  // AVM routers resolve <host>.fritz.box in the LAN only.
+  assert.equal(await rawGet('/setup', 'raspberrypi.fritz.box:7432'), 200);
 });
 
 test('admin password protects the setup UI with a session cookie', async () => {
@@ -238,9 +258,12 @@ test('/healthz reports versions and per-printer state without secrets; providers
   try {
     const res = await fetch(`${base}/healthz`);
     assert.equal(res.status, 200);
+    assert.match(res.headers.get('content-type') ?? '', /application\/json/);
     const text = await res.text();
-    for (const secret of [T1, T2, ACCESS_CODE, CLOUD_PW, MOON_KEY]) assert.ok(!text.includes(secret));
+    for (const secret of [T1, T2, T3, ACCESS_CODE, CLOUD_PW, MOON_KEY, URL_PW, PLUG_PW]) assert.ok(!text.includes(secret), `healthz leaks ${secret}`);
     const body = JSON.parse(text);
+    const p3 = body.printers.find((p: { id: string }) => p.id === 'p3');
+    assert.equal(p3.error, 'connect ECONNREFUSED http://admin:[redacted]@10.0.0.7/printer/info');
     assert.equal(body.contract_version, CONTRACT_VERSION);
     assert.match(body.bridge_version, /^\d+\.\d+\.\d+/);
     assert.equal(typeof body.uptime_s, 'number');
@@ -270,11 +293,107 @@ test('/diagnostics.zip is redacted and refuses cross-site requests', async () =>
   assert.deepEqual(Object.keys(files).sort(), ['config.redacted.json', 'events.json', 'health.json', 'recent.log', 'versions.json']);
   for (const [name, data] of Object.entries(files)) {
     const text = strFromU8(data);
-    for (const secret of [T1, T2, ACCESS_CODE, CLOUD_PW, MOON_KEY, CLOUD_ACCESS, CLOUD_REFRESH, 'abc.def']) assert.ok(!text.includes(secret), `${name} leaks ${secret}`);
+    for (const secret of [T1, T2, T3, ACCESS_CODE, CLOUD_PW, MOON_KEY, CLOUD_ACCESS, CLOUD_REFRESH, 'abc.def', URL_PW, PLUG_PW, 'Plug@Secret']) {
+      assert.ok(!text.includes(secret), `${name} leaks ${secret}`);
+    }
   }
   const cfg = JSON.parse(strFromU8(files['config.redacted.json']));
   assert.equal(cfg.printers[0].flowntAuthToken, '[redacted]');
   assert.equal(cfg.printers[0].adapterSerial, '00M000');
+  assert.equal(cfg.printers[0].adapterUrl, '10.0.0.5', 'a bare address stays readable');
+  assert.equal(cfg.printers[2].adapterUrl, 'http://[redacted]@10.0.0.7');
+  assert.equal(cfg.printers[2].smartPlugUrl, 'http://[redacted]@10.0.0.8/');
+  const { redactText, knownSecrets } = await import('../src/diagnostics.js');
+  assert.ok(knownSecrets(loadMultiConfig()).includes('Plug@Secret'), 'URL passwords are known in decoded form too');
+  assert.equal(redactText('plug http://admin:Plug@Secret@10.0.0.8/rpc failed', knownSecrets(loadMultiConfig())), 'plug http://admin:[redacted]@10.0.0.8/rpc failed');
+  assert.equal(redactText('GET http://u:p@h/x', []), 'GET http://u:[redacted]@h/x', 'any scheme, even unknown passwords');
   assert.deepEqual(cfg.printers[0].bambuCloudToken, { accessToken: '[redacted]', expiresAt: 1 });
   assert.match(strFromU8(files['recent.log']), /leaky line token=\[redacted\]/);
+});
+
+test('network bind without an admin password falls back to loopback and says so in /healthz', async () => {
+  assert.deepEqual(resolveBind({}), { hosts: ['127.0.0.1', '::1'], fallback: false });
+  assert.deepEqual(resolveBind({ FLOWNT_BRIDGE_HOST: '0.0.0.0', FLOWNT_BRIDGE_ADMIN_PASSWORD: 'hunter2-long' }), { hosts: ['0.0.0.0'], fallback: false });
+  // A loopback bind never needs a password.
+  assert.deepEqual(resolveBind({ FLOWNT_BRIDGE_HOST: '127.0.0.1' }), { hosts: ['127.0.0.1'], fallback: false });
+  // Exposure without a password: printers keep running, the UI stays on this computer.
+  assert.deepEqual(resolveBind({ FLOWNT_BRIDGE_HOST: '0.0.0.0' }), { hosts: ['127.0.0.1', '::1'], fallback: true, ignoredHost: '0.0.0.0' });
+  assert.equal(resolveBind({ FLOWNT_BRIDGE_HOST: '::', FLOWNT_BRIDGE_ADMIN_PASSWORD: '   ' }).fallback, true, 'a blank password is no password');
+
+  const { server: s2, base: b2 } = await listen(createApp(callbacks, { bindFallback: true }).app);
+  try {
+    const body = await (await fetch(`${b2}/healthz`)).json() as { bind_fallback: boolean };
+    assert.equal(body.bind_fallback, true);
+  } finally {
+    await close(s2);
+  }
+  // createApp resets the flag: the main server reports a normal bind.
+  const { server: s3, base: b3 } = await listen(createApp(callbacks).app);
+  try {
+    const body = await (await fetch(`${b3}/healthz`)).json() as { bind_fallback: boolean };
+    assert.equal(body.bind_fallback, false);
+  } finally {
+    await close(s3);
+  }
+});
+
+test('placeholder origins can be saved in the setup UI and then pass CORS', async () => {
+  const preview = 'https://flownt-git-develop-buba2017s-projects.vercel.app';
+  assert.equal((await fetch(`${base}/api/version`, { headers: { Origin: preview } })).status, 403);
+  const token = csrfFrom(await (await fetch(`${base}/setup`)).text());
+  // Invalid patterns are refused as a whole.
+  for (const bad of ['https://*.com', 'http://*.example.com', 'https://*']) {
+    const res = await fetch(`${base}/settings/origins`, form({ _csrf: token, origins: `https://self.example\n${bad}` }));
+    assert.equal(res.status, 400, bad);
+    assert.match(await res.text(), /Invalid address/);
+  }
+  assert.equal(loadMultiConfig().allowedOrigins, undefined);
+  const ok = await fetch(`${base}/settings/origins`, form({ _csrf: token, origins: 'https://*-buba2017s-projects.vercel.app\nhttps://self.example' }));
+  assert.equal(ok.status, 302);
+  assert.deepEqual(loadMultiConfig().allowedOrigins, ['https://*-buba2017s-projects.vercel.app', 'https://self.example']);
+  const res = await fetch(`${base}/api/version`, { headers: { Origin: preview } });
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('access-control-allow-origin'), preview);
+  assert.equal((await fetch(`${base}/api/version`, { headers: { Origin: 'https://x.vercel.app' } })).status, 403);
+  assert.equal((await fetch(`${base}/api/version`, { headers: { Origin: 'https://evil.com' } })).status, 403);
+  // The saved list is shown again and the pattern is explained.
+  const page = await (await fetch(`${base}/setup`)).text();
+  assert.match(page, /https:\/\/\*-buba2017s-projects\.vercel\.app/);
+  assert.match(page, /Placeholder: exactly one \*/);
+  // Clean up for the following tests.
+  assert.equal((await fetch(`${base}/settings/origins`, form({ _csrf: token, origins: '' }))).status, 302);
+  assert.equal(loadMultiConfig().allowedOrigins, undefined);
+});
+
+test('rejected job reports are shown on the status page and can be resent with CSRF', async () => {
+  const { Outbox } = await import('../src/outbox.js');
+  const { Clock, FakeBackend, tempDir } = await import('./helpers/bridge.js');
+  const clock = new Clock(), be = new FakeBackend();
+  const outbox = new Outbox(join(tempDir(), 'outbox.json'), be.send, clock.now);
+  be.respond = () => 401;
+  outbox.enqueue('p1', 'X1C', { auth_token: T1, event_type: 'job_complete', source_job_id: 'job-1', contract_version: 2 });
+  await outbox.flush();
+  assert.equal(outbox.stats().rejected, 1);
+  const { server: s2, base: b2 } = await listen(createApp(callbacks, { outbox }).app);
+  try {
+    const page = await (await fetch(`${b2}/`)).text();
+    assert.match(page, /1 rejected by Flownt/);
+    assert.match(page, /action="\/outbox\/redrive"/);
+    assert.equal((await fetch(`${b2}/outbox/redrive`, form({}))).status, 403, 'CSRF required');
+    assert.equal(outbox.stats().rejected, 1);
+    be.respond = () => 200;
+    const res = await fetch(`${b2}/outbox/redrive`, form({ _csrf: csrfFrom(page) }));
+    assert.equal(res.status, 302);
+    assert.equal(res.headers.get('location'), '/?redriven=1');
+    assert.equal(outbox.stats().rejected, 0);
+    assert.match(await (await fetch(`${b2}/?redriven=1`)).text(), /1 report is being resent/);
+    for (let i = 0; i < 100 && be.delivered().length === 0; i++) await new Promise(r => setTimeout(r, 10));
+    assert.equal(be.delivered().length, 1, 'the resend was flushed right away');
+    assert.equal(outbox.stats().pending, 0);
+    // Nothing left: no outbox card, no banner, redirect without a count.
+    assert.equal((await fetch(`${b2}/outbox/redrive`, form({ _csrf: csrfFrom(page) }))).headers.get('location'), '/');
+    assert.doesNotMatch(await (await fetch(`${b2}/`)).text(), /Reports to Flownt/);
+  } finally {
+    await close(s2);
+  }
 });

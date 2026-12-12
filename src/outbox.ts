@@ -179,6 +179,33 @@ export class Outbox {
     return this.dead;
   }
 
+  /**
+   * Moves every rejected entry back into the queue, due now and with a fresh attempt
+   * count — e.g. after the printer's token was corrected or the printer re-created in
+   * Flownt (the current token is picked up on send). Returns how many were re-queued.
+   * The dead-letter file is cleared only once the queue was written, so a failed write
+   * loses nothing.
+   */
+  redrive(): number {
+    if (!this.dead.length) return 0;
+    const t = this.now();
+    const revived: OutboxEntry[] = this.dead.map(({ status: _status, rejectedAt: _rejectedAt, response: _response, lastError: _lastError, ...entry }) =>
+      ({ ...entry, attempts: 0, nextAttemptAt: t }));
+    const before = this.entries;
+    this.entries = [...this.entries, ...revived];
+    try {
+      this.persist();
+    } catch (e) {
+      this.entries = before;
+      throw e;
+    }
+    const n = this.dead.length;
+    this.dead = [];
+    try { writeJsonAtomic(this.deadFile, this.dead); } catch (e) { console.error('[outbox] dead letters not cleared:', (e as Error).message); }
+    console.log(`[outbox] re-queued ${n} rejected job event(s)`);
+    return n;
+  }
+
   stats(): OutboxStats {
     const awaitingMaterial = this.entries.filter(e => e.pendingMaterial).length;
     const rejected = this.dead.length;

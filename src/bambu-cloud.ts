@@ -136,8 +136,10 @@ export class BambuCloudSession implements CloudTaskSource {
 }
 
 /**
- * Legacy access with e-mail + password from the local bridge config. Accounts that get a
- * login code by e-mail cannot use it; prefer the token from Flownt.
+ * @deprecated Legacy access with e-mail + password from the local bridge config. The
+ * config no longer carries these fields (config.ts strips and purges them), so this
+ * class is unreachable; it only remains until the legacy branch in cloud-sources.ts is
+ * removed with it. The cloud session comes encrypted from Flownt (BambuCloudSession).
  */
 export class BambuCloudClient implements CloudTaskSource {
   private token: string | null = null;

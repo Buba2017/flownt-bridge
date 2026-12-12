@@ -20,6 +20,9 @@ LAN-only-Modus zu versetzen. Ob die Kamera verfügbar ist, hängt von Modell und
 4. In Flownt unter **Drucker & Geräte** auf der Druckerkarte die Kamera öffnen (**Live-Kamera öffnen**).
 5. Läuft die Bridge auf einem anderen Rechner, dessen Adresse eingeben, z. B.
    `http://192.168.1.50:7432`. Die IP-Adresse des Druckers ist nicht die Adresse der Bridge.
+   Dafür muss die Bridge dort mit `FLOWNT_BRIDGE_HOST=0.0.0.0` **und**
+   `FLOWNT_BRIDGE_ADMIN_PASSWORD` laufen (siehe [README](README.md#betrieb-auf-einem-server-und-eigene-flownt-instanz));
+   ohne Passwort bleibt sie nur auf dem eigenen Rechner erreichbar.
 6. Die Abfrage des Browsers nach Zugriff auf das lokale Netzwerk erlauben.
 
 Das Druckerformular der Bridge hat den Punkt **Kamera-Verbindung**. **Automatisch** nutzt einen
@@ -31,7 +34,9 @@ Drucker einschalten und erneut versuchen.
 Bei einer eigenen Flownt-Instanz deren genauen Browser-Origin erlauben: mit
 `FLOWNT_ALLOWED_ORIGINS=https://flownt.example.com` (mehrere kommagetrennt; das ältere
 `FLOWNT_CAMERA_ORIGINS` funktioniert weiterhin) oder in der Bridge-Oberfläche unter
-**Einstellungen → Weitere Flownt-Adressen**. Umgebungsvariablen werden beim Start des Prozesses
+**Einstellungen → Weitere Flownt-Adressen**. Für wechselnde Adressen (Vorschau-Deployments)
+gibt es Platzhalter wie `https://*-dein-team.vercel.app`, Regeln in der
+[README](README.md#sicherheitsmodell-der-lokalen-api). Umgebungsvariablen werden beim Start des Prozesses
 gelesen, nicht aus einer `.env`-Datei. Kamera, Druckerbefehle und Etikettendruck nutzen dieselbe
 Liste erlaubter Origins.
 
