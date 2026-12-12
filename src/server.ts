@@ -29,10 +29,26 @@ import { getOutbox, type Outbox } from './outbox.js';
 const log = createLogger('server');
 const PORT = Number(process.env.FLOWNT_BRIDGE_PORT) || 7432;
 
-const LOOPBACK_HOSTS: readonly string[] = ['127.0.0.1', '::1'];
+/** One listener of the web server. */
+export interface BindTarget {
+  host: string;
+  /** IPv6-only socket (no IPv4 mapping), so it can sit next to the IPv4 wildcard on the same port. */
+  ipv6Only?: boolean;
+  /** May fail (e.g. IPv6 disabled on the system) without stopping the bridge. */
+  optional?: boolean;
+}
+
+const LOOPBACK_TARGETS: readonly BindTarget[] = [{ host: '127.0.0.1' }, { host: '::1', optional: true }];
+/**
+ * "All interfaces": IPv4 wildcard plus an IPv6-only wildcard. A `.local` or `.fritz.box`
+ * name resolves to the IPv6 addresses of the Pi as well, and Chrome does not fall back to
+ * IPv4 when the IPv6 connection is refused (ERR_ADDRESS_UNREACHABLE) — an IPv4-only bind
+ * made http://<name>:7432 unreachable from browsers in dual-stack home networks.
+ */
+const ALL_INTERFACES_TARGETS: readonly BindTarget[] = [{ host: '0.0.0.0' }, { host: '::', ipv6Only: true, optional: true }];
 
 export interface BindPlan {
-  hosts: string[];
+  targets: BindTarget[];
   /** FLOWNT_BRIDGE_HOST asked for network exposure without an admin password: bound to loopback instead. */
   fallback: boolean;
   /** The host that was ignored (only with `fallback`). */
@@ -50,11 +66,13 @@ export interface BindPlan {
  */
 export function resolveBind(env: NodeJS.ProcessEnv = process.env): BindPlan {
   const host = env.FLOWNT_BRIDGE_HOST?.trim();
-  if (!host) return { hosts: [...LOOPBACK_HOSTS], fallback: false };
+  if (!host) return { targets: LOOPBACK_TARGETS.map(t => ({ ...t })), fallback: false };
   if (!isLoopbackBind(host) && !env.FLOWNT_BRIDGE_ADMIN_PASSWORD?.trim()) {
-    return { hosts: [...LOOPBACK_HOSTS], fallback: true, ignoredHost: host };
+    return { targets: LOOPBACK_TARGETS.map(t => ({ ...t })), fallback: true, ignoredHost: host };
   }
-  return { hosts: [host], fallback: false };
+  if (host === '0.0.0.0') return { targets: ALL_INTERFACES_TARGETS.map(t => ({ ...t })), fallback: false };
+  // "::" (or "[::]") is a dual-stack wildcard on its own; any other address is taken as is.
+  return { targets: [{ host: host.replace(/^\[|\]$/g, '') }], fallback: false };
 }
 
 // Per-process state the HTML shell needs: the CSRF token injected into every form and
@@ -1693,7 +1711,7 @@ export function createApp(callbacks: ServerCallbacks, options: AppOptions = {}) 
 
 export function startServer(callbacks: ServerCallbacks): void {
   const bind = resolveBind();
-  const { hosts } = bind;
+  const { targets } = bind;
   const adminPassword = process.env.FLOWNT_BRIDGE_ADMIN_PASSWORD?.trim() || undefined;
   const { app, cameraRelay } = createApp(callbacks, { adminPassword, port: PORT, bindFallback: bind.fallback });
 
@@ -1703,19 +1721,19 @@ export function startServer(callbacks: ServerCallbacks): void {
       + 'Für den Zugriff aus dem Netzwerk FLOWNT_BRIDGE_ADMIN_PASSWORD setzen und die Bridge neu starten, '
       + 'oder per SSH-Tunnel auf localhost:' + PORT + ' zugreifen.');
   }
-  const exposed = hosts.filter(h => !isLoopbackBind(h));
+  const exposed = targets.filter(t => !isLoopbackBind(t.host));
   if (exposed.length) {
-    log.warn(`Web UI and API are reachable from the network (FLOWNT_BRIDGE_HOST=${exposed.join(',')}). The setup UI requires the admin password.`);
+    log.warn(`Web UI and API are reachable from the network (FLOWNT_BRIDGE_HOST=${exposed.map(t => t.host).join(',')}). The setup UI requires the admin password.`);
   }
 
-  const servers = hosts.map((host, i) => {
-    const server = app.listen(PORT, host);
+  const servers = targets.map(({ host, ipv6Only, optional }) => {
+    const server = app.listen({ port: PORT, host, ipv6Only: ipv6Only ?? false });
     server.on('listening', () => {
       log.info(`Web UI running at http://${host.includes(':') ? `[${host}]` : host}:${PORT}`);
     });
     server.on('error', (e: NodeJS.ErrnoException) => {
-      // The extra IPv6 loopback listener is optional (IPv6 may be disabled).
-      if (i > 0 && hosts.length === LOOPBACK_HOSTS.length) {
+      // The extra IPv6 listener is optional (IPv6 may be disabled on the system).
+      if (optional) {
         log.debug(`Optional listener on ${host} not available: ${e.code ?? e.message}`);
         return;
       }

@@ -312,12 +312,18 @@ test('/diagnostics.zip is redacted and refuses cross-site requests', async () =>
 });
 
 test('network bind without an admin password falls back to loopback and says so in /healthz', async () => {
-  assert.deepEqual(resolveBind({}), { hosts: ['127.0.0.1', '::1'], fallback: false });
-  assert.deepEqual(resolveBind({ FLOWNT_BRIDGE_HOST: '0.0.0.0', FLOWNT_BRIDGE_ADMIN_PASSWORD: 'hunter2-long' }), { hosts: ['0.0.0.0'], fallback: false });
+  const loopback = [{ host: '127.0.0.1' }, { host: '::1', optional: true }];
+  assert.deepEqual(resolveBind({}), { targets: loopback, fallback: false });
+  // 0.0.0.0 means all interfaces, IPv6 included: a .local name resolves to the Pi's IPv6
+  // addresses too, and Chrome does not fall back to IPv4 when that connection is refused.
+  assert.deepEqual(resolveBind({ FLOWNT_BRIDGE_HOST: '0.0.0.0', FLOWNT_BRIDGE_ADMIN_PASSWORD: 'hunter2-long' }),
+    { targets: [{ host: '0.0.0.0' }, { host: '::', ipv6Only: true, optional: true }], fallback: false });
+  assert.deepEqual(resolveBind({ FLOWNT_BRIDGE_HOST: '[::]', FLOWNT_BRIDGE_ADMIN_PASSWORD: 'hunter2-long' }), { targets: [{ host: '::' }], fallback: false });
+  assert.deepEqual(resolveBind({ FLOWNT_BRIDGE_HOST: '192.168.1.5', FLOWNT_BRIDGE_ADMIN_PASSWORD: 'hunter2-long' }), { targets: [{ host: '192.168.1.5' }], fallback: false });
   // A loopback bind never needs a password.
-  assert.deepEqual(resolveBind({ FLOWNT_BRIDGE_HOST: '127.0.0.1' }), { hosts: ['127.0.0.1'], fallback: false });
+  assert.deepEqual(resolveBind({ FLOWNT_BRIDGE_HOST: '127.0.0.1' }), { targets: [{ host: '127.0.0.1' }], fallback: false });
   // Exposure without a password: printers keep running, the UI stays on this computer.
-  assert.deepEqual(resolveBind({ FLOWNT_BRIDGE_HOST: '0.0.0.0' }), { hosts: ['127.0.0.1', '::1'], fallback: true, ignoredHost: '0.0.0.0' });
+  assert.deepEqual(resolveBind({ FLOWNT_BRIDGE_HOST: '0.0.0.0' }), { targets: loopback, fallback: true, ignoredHost: '0.0.0.0' });
   assert.equal(resolveBind({ FLOWNT_BRIDGE_HOST: '::', FLOWNT_BRIDGE_ADMIN_PASSWORD: '   ' }).fallback, true, 'a blank password is no password');
 
   const { server: s2, base: b2 } = await listen(createApp(callbacks, { bindFallback: true }).app);
