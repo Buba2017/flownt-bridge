@@ -48,7 +48,10 @@ Ausgang kommt aus dem vom Adapter normalisierten `PrinterSnapshot.jobResult`
 Terminal-Events gehen über die persistente Outbox (`src/outbox.ts`, `outbox.json`): Wiederholung
 mit Backoff, bis Flownt sie annimmt, auch über Neustarts. `source_job_id` ist immer gesetzt; das
 Backend bucht je (Drucker, `source_job_id`) höchstens einmal, Wiederholungen sind also
-unschädlich. Dauerhaft abgelehnte Events (4xx außer 408/429) landen in `outbox-rejected.json`.
+unschädlich. Dauerhaft abgelehnte Events (4xx außer 408/429) landen in `outbox-rejected.json`;
+`Outbox.redrive()` (Statusseite „Abgelehnte Meldungen erneut senden“, `POST /outbox/redrive`)
+stellt sie mit zurückgesetzten Versuchen wieder in die Warteschlange, der Token kommt beim Senden
+aus der aktuellen Konfiguration.
 
 `job_started`/`state_changed`/`spool_assigned` sind **bewusst nicht** als eigene Events ausgeführt —
 sie stecken in `status_update` + `printer_status`; das Spulen-Matching passiert backend-seitig.
