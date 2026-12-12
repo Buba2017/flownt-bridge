@@ -237,7 +237,8 @@ export function buildTerminalBody(
       pending: {
         until: end.finishedAt + MATERIAL_LOOKUP_MS, nextAt: end.finishedAt, attempts: 0,
         printFile: s.printFile, plateIndex: s.plateIndex ?? null, fileUnreadable: !canRefetch,
-        serial: cfg.adapterSerial || undefined, jobIds: ids, startedAt: s.startedAt, finishedAt: end.finishedAt,
+        serial: cfg.adapterSerial || undefined, jobIds: ids, cloudJob: !!(s.jobIds?.subtaskId || s.jobIds?.jobId),
+        startedAt: s.startedAt, finishedAt: end.finishedAt,
         fraction, mapping: s.filamentMapping, activeSlot: s.lastActiveSlot, amsSlots: jobSlots, fallback,
         estimatedMin: s.estimatedDurationMin,
       },
@@ -267,9 +268,12 @@ export function materialEnricher(
     if (pm.fileUnreadable && (!cloud || !pm.serial)) return 'exhausted';
     if (cloud && pm.serial) {
       const tasks = await cloud.listTasks(pm.serial);
-      const task = tasks && matchCloudTask(tasks, {
+      // Only a cloud job has its own task in the history. A LAN job (task_id only) goes
+      // straight to the template lookup below; matching it by time would hand it the
+      // grams of whatever cloud print ended nearby.
+      const task = tasks && (pm.cloudJob ?? true) ? matchCloudTask(tasks, {
         serial: pm.serial, ids: pm.jobIds, startedAt: pm.startedAt, finishedAt: pm.finishedAt, title: pm.printFile,
-      });
+      }) : null;
       if (task) {
         const lines = cloudTaskLines(task, pm.amsSlots, pm.fraction);
         if (lines.length) return { lines, source: 'Bambu Cloud' };

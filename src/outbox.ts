@@ -40,6 +40,13 @@ export interface PendingMaterial {
   fileUnreadable: boolean;
   serial?: string;
   jobIds: string[];
+  /**
+   * The printer reported a cloud id (subtask_id / job_id) for this job, so the cloud task
+   * history has a record of it that may be matched by time. LAN jobs (task_id only) must
+   * not take a cloud task by time: a short calibration print right after a long cloud
+   * print got that print's grams. Absent in entries written by older bridges = true.
+   */
+  cloudJob?: boolean;
   startedAt: number;
   finishedAt: number;
   /** Share printed for failed/cancelled jobs (scales full-job weights), null if complete. */

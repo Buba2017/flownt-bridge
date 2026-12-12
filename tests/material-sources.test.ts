@@ -168,6 +168,9 @@ test('terminal body defers a job without slicer weights; the enricher finds file
   assert.ok(deferred.pending);
   assert.equal(deferred.pending.fileUnreadable, false, 'the card is still tried once (X1C reprints report /data/)');
   assert.deepEqual(deferred.pending.jobIds, ['5538']);
+  assert.equal(deferred.pending.cloudJob, false, 'task_id only = LAN job');
+  const cloudSession = { ...session, jobIds: { taskId: '5538', subtaskId: '1314417462', jobId: '1314417462' } };
+  assert.equal(buildTerminalBody(cfg(), snap, { ...end, session: cloudSession }, null, { canRefetch: true, hasCloud: true }).pending?.cloudJob, true);
   assert.equal(deferred.pending.fallback[0].grams, 150);
 
   // A failed job whose printed share is unknown isn't deferred: the whole job's weight
@@ -190,7 +193,8 @@ test('terminal body defers a job without slicer weights; the enricher finds file
 
   const cloud = { listTasks: async () => parseCloudTasks(tasksResponse) };
   const enrich = materialEnricher({ getSnapshot: async () => snap }, () => ({ ...cfg(), adapterSerial: '20P6BJ650604116' }), () => cloud);
-  const found = await enrich({ ...deferred.pending, serial: '20P6BJ650604116' });
+  // A cloud job whose id the history does not list under that id: title + time match.
+  const found = await enrich({ ...deferred.pending, serial: '20P6BJ650604116', cloudJob: true });
   assert.equal(found?.source, 'Bambu Cloud');
   assert.equal(found?.lines[0].grams, 150.2);
   assert.equal(found?.lines[0].tray_uuid, 'UUID-A2');
@@ -289,4 +293,25 @@ test('cloud login from the config: one client per account, a corrected password 
   assert.equal(cloudSourceFor(withLogin('A@b.c', 'wrong')), first);
   assert.notEqual(cloudSourceFor(withLogin('a@b.c', 'right')), first);
   assert.equal(cloudSourceFor(cfg()), null);
+});
+
+test('a LAN job never takes a cloud task by time: short print right after a long cloud print', async () => {
+  const { materialEnricher } = await import('../src/bridge.js');
+  // Cloud job "Other Model", 120 g, ended 11:00. LAN print "Calibration Cube" 11:05–11:09,
+  // file not readable, no earlier run of it in the cloud.
+  const tasks = parseCloudTasks({ hits: [
+    { id: 900100, deviceId: 'S1', title: 'Other Model', status: 2, costTime: 7200, weight: 120,
+      startTime: '2026-10-07T09:00:00Z', endTime: '2026-10-07T11:00:00Z', amsDetailMapping: [{ ams: 0, weight: 120, filamentType: 'PLA' }] },
+  ] });
+  const enrich = materialEnricher({ getSnapshot: async () => ({ status: 'idle' as const }) }, () => ({ ...cfg(), adapterSerial: 'S1' }), () => ({ listTasks: async () => tasks }));
+  const lan: PendingMaterial = pending({
+    serial: 'S1', jobIds: ['42'], cloudJob: false, printFile: 'Calibration Cube', estimatedMin: 4, fileUnreadable: true,
+    startedAt: Date.parse('2026-10-07T11:05:00Z'), finishedAt: Date.parse('2026-10-07T11:09:00Z'),
+  });
+  assert.equal(await enrich(lan), 'exhausted', 'no cloud task for a LAN job, nothing left to wait for');
+  // The same job reported with a cloud id is matched by id, and by time when the id is unknown.
+  assert.equal((await enrich({ ...lan, cloudJob: true, jobIds: ['900100'] }) as { source: string }).source, 'Bambu Cloud');
+  assert.equal((await enrich({ ...lan, cloudJob: true, printFile: 'Other Model' }) as { source: string }).source, 'Bambu Cloud', 'cloud job, title match within the window');
+  // An entry written by an older bridge (no flag) keeps the old behaviour.
+  assert.equal((await enrich({ ...lan, cloudJob: undefined }) as { source: string }).source, 'Bambu Cloud');
 });
