@@ -10,6 +10,23 @@
 # specific release; $env:FLOWNT_SKIP_CHECKSUM = '1' skips the check (only for old
 # releases published without SHA256SUMS).
 $ErrorActionPreference = 'Stop'
+
+# A LAN bind (FLOWNT_BRIDGE_HOST other than loopback) without an admin password would leave
+# the setup UI open to everyone on the network: stop before anything is downloaded. The
+# Windows installer stores no environment variables; both values must be set in the
+# environment the bridge starts from. `throw` keeps an `irm | iex` window open to read it.
+$bindHost = "$env:FLOWNT_BRIDGE_HOST".Trim()
+if ($bindHost -and $bindHost -notin @('localhost', '127.0.0.1', '::1', '[::1]') -and -not $bindHost.StartsWith('127.') `
+    -and -not "$env:FLOWNT_BRIDGE_ADMIN_PASSWORD") {
+  Write-Host "Abbruch: FLOWNT_BRIDGE_HOST=$bindHost, aber kein Admin-Passwort." -ForegroundColor Red
+  Write-Host "  Mit dieser Adresse ist die Web-Oberflaeche aus dem Netzwerk erreichbar; ohne Passwort koennte"
+  Write-Host "  jeder im Netz Drucker und Einstellungen aendern. Es wurde nichts geaendert."
+  Write-Host "  Beides zusammen setzen, z. B.:"
+  Write-Host "    `$env:FLOWNT_BRIDGE_HOST = '0.0.0.0'; `$env:FLOWNT_BRIDGE_ADMIN_PASSWORD = 'ein-langes-passwort'"
+  Write-Host "  oder FLOWNT_BRIDGE_HOST weglassen (dann ist die Oberflaeche nur auf diesem PC erreichbar)."
+  throw "FLOWNT_BRIDGE_HOST ohne FLOWNT_BRIDGE_ADMIN_PASSWORD"
+}
+
 $repo  = 'Buba2017/flownt-bridge'
 $port  = 7432
 $dir   = Join-Path $env:LOCALAPPDATA 'flownt-bridge'
