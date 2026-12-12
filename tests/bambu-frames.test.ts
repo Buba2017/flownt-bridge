@@ -74,3 +74,18 @@ test('dual nozzle: the extruder block decides; a cached "no tray" does not hide 
   b.handleMessage(JSON.stringify({ print: { command: 'push_status', ams: { tray_now: '2' } } }));
   assert.equal((await b.getSnapshot()).activeMqttSlot, 6);
 });
+
+test('layer counter at a job start comes from 3D.layer_num (top-level still holds the previous job)', async () => {
+  const a = adapter();
+  const frame = loadFrame('x2d', 'job-start-stale-layer');
+  assert.equal(frame.print!.layer_num, 29, 'fixture: stale top-level value');
+  assert.equal(frame.print!['3D'].layer_num, 0);
+  a.handleMessage(json(frame));
+  const s = await a.getSnapshot();
+  assert.equal(s.layerNum, 0);
+  assert.equal(s.totalLayers, 29);
+  // Frames without the 3D block (older firmware) still use the top-level counter.
+  const b = adapter();
+  b.handleMessage(JSON.stringify({ print: { command: 'push_status', gcode_state: 'RUNNING', task_id: '1', layer_num: 12, total_layer_num: 40 } }));
+  assert.equal((await b.getSnapshot()).layerNum, 12);
+});

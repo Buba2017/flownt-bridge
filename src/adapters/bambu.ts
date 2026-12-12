@@ -671,8 +671,11 @@ export class BambuAdapter implements Adapter {
     const st = this.state as BambuPrint;
     const prev = this.snapshot;
     const ams = st.ams;
-    const layerNum = toInt(st.layer_num ?? st['3D']?.layer_num);
-    const totalLayers = toInt(st.total_layer_num ?? st['3D']?.total_layer_num);
+    // 3D.layer_num first: at a job start the top-level layer_num still shows the previous
+    // job's last layer (captured 29/29 at 0 %) while 3D.layer_num is already 0. With the
+    // stale value a job failing at 1 % would count as fully printed.
+    const layerNum = toInt(st['3D']?.layer_num ?? st.layer_num);
+    const totalLayers = toInt(st['3D']?.total_layer_num ?? st.total_layer_num);
     const startS = toInt(st.gcode_start_time);
     return {
       status,
