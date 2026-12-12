@@ -31,7 +31,11 @@ die `SHA256SUMS` des Releases, richtet den Autostart ein und startet die Bridge.
 nicht benötigt. Erneutes Ausführen aktualisiert auf die neueste Version.
 
 Unterstützt werden nur 64-Bit-Systeme (`arm64`/`aarch64` und `x86_64`/`amd64`). Ein
-32-Bit-Raspberry-Pi-OS wird abgelehnt.
+32-Bit-Betriebssystem wird abgelehnt, auch auf einem 64-Bit-Prozessor: Ein 32-Bit-Raspberry-Pi-OS
+auf einem Pi 4 oder 5 meldet zwar einen 64-Bit-Kernel, kann die Binary aber nicht starten. Der
+Installer prüft das (`getconf LONG_BIT`, `dpkg --print-architecture`) und bricht mit „64-Bit-
+Betriebssystem nötig“ ab; dann Raspberry Pi OS (64-bit) installieren. Nach dem Start prüft der
+Installer außerdem, ob der Dienst wirklich läuft, und zeigt sonst die letzten Log-Zeilen.
 
 **macOS und Linux:**
 ```bash
@@ -66,6 +70,38 @@ Weitere Installer-Optionen:
   `SHA256SUMS` veröffentlicht wurden.
 - Unter Linux übernimmt der Installer Einstellungen für den Dienst, siehe
   [Betrieb auf einem Server](#betrieb-auf-einem-server-und-eigene-flownt-instanz).
+
+### Update
+
+Denselben Installer-Befehl erneut ausführen. Drucker, Kopplung und Access Codes bleiben
+erhalten, unter Linux auch die Einstellungen in `flownt-bridge.env`.
+
+**Raspberry Pi und Linux-Server, Update von 0.9.x:** Seit 0.10.0 ist die Web-Oberfläche
+standardmäßig nur noch auf dem Gerät selbst erreichbar (`127.0.0.1`), nicht mehr im ganzen
+Netzwerk. Findet der Installer eine bestehende Installation ohne gespeicherte Bind-Adresse,
+fragt er im Terminal, ob die Bridge weiterhin aus dem Netzwerk erreichbar sein soll, und
+verlangt dafür ein Admin-Passwort (mindestens 8 Zeichen). Ohne Terminal, oder um die Frage
+zu überspringen, beide Werte direkt mitgeben; sie werden in `flownt-bridge.env` gespeichert:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Buba2017/flownt-bridge/main/install.sh \
+  | sudo FLOWNT_BRIDGE_HOST=0.0.0.0 FLOWNT_BRIDGE_ADMIN_PASSWORD='ein-langes-passwort' bash
+```
+
+Die Oberfläche fragt danach beim Aufruf aus dem Netzwerk das Passwort ab. `FLOWNT_BRIDGE_HOST`
+ohne Passwort lehnt der Installer ab.
+
+**Gespeicherte Einstellung wieder entfernen** (z. B. zurück auf „nur dieses Gerät“): die
+betreffende Zeile aus `/opt/flownt-bridge/flownt-bridge.env` löschen (User-Dienst:
+`~/.flownt-bridge/flownt-bridge.env`) und den Dienst neu starten:
+
+```bash
+sudo nano /opt/flownt-bridge/flownt-bridge.env     # Zeile FLOWNT_BRIDGE_HOST=… löschen
+sudo systemctl restart flownt-bridge
+```
+
+Der Installer schreibt nur Werte, die ihm übergeben werden; bereits gespeicherte Zeilen lässt
+er unverändert.
 
 ### Variante B – Binary manuell
 
