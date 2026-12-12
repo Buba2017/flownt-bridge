@@ -385,7 +385,7 @@ print_summary() {
     say "    ${INSTALLER_CMD}"
   elif [ "$LAN" = "1" ] && ! env_has FLOWNT_BRIDGE_ADMIN_PASSWORD; then
     say ""
-    say "  ${YELLOW}Achtung: im Netzwerk erreichbar, aber ohne Admin-Passwort.${NC} Setze FLOWNT_BRIDGE_ADMIN_PASSWORD."
+    say "  ${YELLOW}Achtung: FLOWNT_BRIDGE_HOST ohne FLOWNT_BRIDGE_ADMIN_PASSWORD wird ignoriert${NC} — die Bridge lauscht nur auf 127.0.0.1. Passwort setzen, dann ist sie im Netzwerk erreichbar."
   fi
   say ""
 }
