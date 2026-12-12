@@ -65,9 +65,20 @@ test('RFID remaining-% estimate', () => {
     { filamentIndex: 0, grams: 100, color: '#FF0000', filament_type: 'PLA', slotRef: { source: 'ams', value: 0 },
       measureSource: 'ams_remain', tray_uuid: 'U1' },
   ], 'only the slot whose spool stayed and dropped counts');
-  assert.equal(amsRemainLines(start, end, 20)[0].grams, 125, 'adopted at 20 %: extrapolated');
+  assert.equal(amsRemainLines(start, end, 20)[0].grams, 125, 'adopted at 20 %, completed: extrapolated to the whole job');
   assert.deepEqual(amsRemainLines(start, end, 60), [], 'adopted late: no estimate');
   assert.deepEqual(amsRemainLines(undefined, end), []);
+});
+
+test('RFID estimate of a job adopted mid-print and then cancelled is scaled to the printed share only', () => {
+  // Adopted at 20 %, cancelled at 60 %: the 400 g drop covers 40 % of the job. Printed in
+  // all: 60 % → 400 × 0.6 / 0.4 = 600 g — not 500 g (whole job) as before.
+  const start = [slot(0, 0, 80, 'U1')], end = [slot(0, 0, 40, 'U1')];
+  assert.equal(amsRemainLines(start, end, 20, 0.6)[0].grams, 600);
+  assert.equal(amsRemainLines(start, end, 20, 1)[0].grams, 500, 'completed: same as before');
+  assert.equal(amsRemainLines(start, end, 20, null)[0].grams, 400, 'share unknown: the drop as measured');
+  assert.equal(amsRemainLines(start, end, 0, 0.6)[0].grams, 400, 'seen from the start: nothing to extrapolate');
+  assert.deepEqual(amsRemainLines(start, end, 20, 0.1), [], 'ended before the observed share: nothing measurable');
 });
 
 const pending = (over: Partial<PendingMaterial> = {}): PendingMaterial => ({

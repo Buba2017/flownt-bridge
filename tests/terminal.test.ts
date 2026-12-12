@@ -118,3 +118,17 @@ test('slicer prediction of the printed plate', () => {
   assert.equal(parseSlicePrediction(file, 1), 600);
   assert.equal(parseSlicePrediction(Buffer.from('not a zip')), null);
 });
+
+test('job_failed without slicer weights: the RFID drop of a job adopted mid-print is scaled to the printed share', async () => {
+  const dir = tempDir(), be = new FakeBackend();
+  const at = (remain: number) => [{ ...ams[0], remain }];
+  await runSteps([
+    () => base({ progressPct: 20, amsSlots: at(80) }),            // adopted at 20 %
+    () => base({ progressPct: 60, amsSlots: at(40) }),            // 40 % of the spool used so far
+    () => base({ status: 'error', jobState: 'failed', jobResult: 'aborted', progressPct: 60, amsSlots: at(40) }),
+    () => base({ status: 'error', jobState: 'failed', jobResult: 'aborted', progressPct: 60, amsSlots: at(40) }),
+  ], { dir, backend: be, clock: new Clock() });
+  const [b] = be.delivered('job_failed');
+  assert.equal(b.outcome, 'cancelled');
+  assert.deepEqual(b.filament_weights?.map(l => [l.grams, l.measureSource]), [[600, 'ams_remain']]);
+});

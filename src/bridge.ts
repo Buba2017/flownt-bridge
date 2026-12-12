@@ -218,8 +218,9 @@ export function buildTerminalBody(
   const fraction = eventType === 'job_failed' ? printedFraction(s) : null;
   if (eventType === 'job_failed' && fraction === 0) return { body }; // nothing printed
 
-  // The RFID remaining-% drop: the last resort after slicer weights, file and cloud.
-  const fallback = amsRemainLines(s.amsSlotsAtStart, jobSlots, s.amsStartProgressPct ?? 0);
+  // The RFID remaining-% drop: the last resort after slicer weights, file and cloud. A
+  // completed job printed everything (share 1); a failed one the share reached.
+  const fallback = amsRemainLines(s.amsSlotsAtStart, jobSlots, s.amsStartProgressPct ?? 0, eventType === 'job_complete' ? 1 : fraction);
   if (s.parsedFilamentWeights.length) {
     if (eventType === 'job_complete' || fraction != null) {
       body.filament_weights = slicerLines(s.parsedFilamentWeights, ctx, fraction, (t, m) => addEvent(cfg.id, t, m));
