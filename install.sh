@@ -164,6 +164,7 @@ EOF
   say "${GREEN}✓ Autostart eingerichtet${NC} (launchd, startet bei Anmeldung)"
   RUN_HINT="launchctl unload $PLIST   # stoppen"
   LOG_HINT="tail -f $INSTALL_DIR/bridge.log"
+  STATUS_HINT="launchctl list | grep app.flownt.bridge"
 }
 
 # Settings for the service (see header). Values are double-quoted for systemd.
@@ -210,8 +211,10 @@ EnvironmentFile=-$ENV_FILE"
     # case), so the new binary takes effect immediately
     systemctl restart flownt-bridge
     say "${GREEN}✓ Autostart eingerichtet${NC} (systemd System-Service als '$SVC_USER')"
+    SYSTEMCTL=(systemctl); JOURNALCTL=(journalctl)
     RUN_HINT="sudo systemctl stop flownt-bridge"
     LOG_HINT="journalctl -fu flownt-bridge"
+    STATUS_HINT="systemctl status flownt-bridge"
   else
     # Non-root → user service
     mkdir -p "$HOME/.config/systemd/user"
@@ -222,12 +225,48 @@ EnvironmentFile=-$ENV_FILE"
     systemctl --user restart flownt-bridge   # restart instead of enable --now, see above
     loginctl enable-linger "$(id -un)" 2>/dev/null || true   # keep running without an active login
     say "${GREEN}✓ Autostart eingerichtet${NC} (systemd User-Service)"
+    SYSTEMCTL=(systemctl --user); JOURNALCTL=(journalctl --user)
     RUN_HINT="systemctl --user stop flownt-bridge"
     LOG_HINT="journalctl --user -fu flownt-bridge"
+    STATUS_HINT="systemctl --user status flownt-bridge"
   fi
 }
 
-# ── 4) Address + summary ──────────────────────────────────────────────────────
+# ── 4) Did the service actually start? ────────────────────────────────────────
+# systemd reports a Type=simple unit as active right after `restart` even if the
+# binary dies a moment later (then "activating (auto-restart)"), so check twice.
+service_running() {
+  if [ "$PLATFORM" = "macos" ]; then
+    local PID
+    PID="$(launchctl list 2>/dev/null | awk -v l="app.flownt.bridge" '$3 == l { print $1 }')"
+    [ -n "$PID" ] && [ "$PID" != "-" ]
+  else
+    "${SYSTEMCTL[@]}" is-active --quiet flownt-bridge
+  fi
+}
+
+wait_for_service() {
+  sleep 2
+  if service_running; then
+    sleep 3
+    service_running && return 0
+  fi
+  say ""
+  say "${RED}✗ Die Bridge läuft nach dem Start nicht.${NC} Letzte Log-Zeilen:"
+  say ""
+  if [ "$PLATFORM" = "macos" ]; then
+    tail -n 20 "$INSTALL_DIR/bridge.stdout.log" "$INSTALL_DIR/bridge.log" 2>/dev/null || true
+  else
+    "${JOURNALCTL[@]}" -u flownt-bridge -n 20 --no-pager 2>/dev/null || true
+  fi
+  say ""
+  say "  Status:  ${STATUS_HINT}"
+  say "  Logs:    ${LOG_HINT}"
+  say "  Hilfe:   https://github.com/${REPO}/issues"
+  exit 1
+}
+
+# ── 5) Address + summary ──────────────────────────────────────────────────────
 print_summary() {
   local IP="localhost" LAN=0 BIND
   if [ "$PLATFORM" = "linux" ] && [ -f "$ENV_FILE" ]; then
@@ -270,7 +309,7 @@ main() {
   else
     install_linux
   fi
-  sleep 2
+  wait_for_service
   print_summary
 }
 
