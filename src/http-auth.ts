@@ -217,14 +217,30 @@ export function parseCookies(header: string | undefined): Record<string, string>
 }
 
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+// Brute-force protection. Per address: MAX_FAILS misses within FAIL_WINDOW_MS lock the
+// address for LOCK_MS, counted from the miss that completed the lockout (not from the
+// first miss, which let a steady guesser continue 10 min after its first try). Across
+// all addresses: GLOBAL_MAX_FAILS misses within the window lock everyone, because an
+// attacker with an IPv6 /64 or a botnet has as many addresses as it likes. Each further
+// global lockout without a quiet window in between doubles the duration.
 const FAIL_WINDOW_MS = 10 * 60 * 1000;
 const MAX_FAILS = 10;
+const LOCK_MS = 10 * 60 * 1000;
+const GLOBAL_MAX_FAILS = 50;
+const GLOBAL_LOCK_MAX_MS = 6 * 60 * 60 * 1000;
+const MAX_TRACKED_ADDRESSES = 1000;
+
+interface FailRecord { count: number; since: number; lockedUntil: number }
 
 /** Optional password for the setup UI (FLOWNT_BRIDGE_ADMIN_PASSWORD), with in-memory sessions. */
 export class AdminAuth {
   readonly cookieName: string;
   private sessions = new Map<string, number>();
-  private fails = new Map<string, { count: number; since: number }>();
+  private fails = new Map<string, FailRecord>();
+  private global: FailRecord = { count: 0, since: 0, lockedUntil: 0 };
+  /** Consecutive global lockouts (escalation); reset after a quiet window. */
+  private globalLockouts = 0;
+  private lastGlobalLockEnd = 0;
 
   constructor(
     private readonly password: string | undefined,
@@ -238,18 +254,60 @@ export class AdminAuth {
 
   get enabled(): boolean { return !!this.password; }
 
-  /** Whether too many failed logins came from this address recently. */
+  /** Whether this address, or everyone, is locked out after too many failed logins. */
   locked(remote: string): boolean {
+    return this.globalLocked() || this.addressLocked(remote);
+  }
+
+  /** Whether all addresses are locked out (global miss counter); unlocks when the time is up. */
+  globalLocked(): boolean {
+    const g = this.global;
+    if (!g.lockedUntil) return false;
+    if (this.now() < g.lockedUntil) return true;
+    g.lockedUntil = 0;
+    g.count = 0;
+    return false;
+  }
+
+  private addressLocked(remote: string): boolean {
     const f = this.fails.get(remote);
     if (!f) return false;
-    if (this.now() - f.since > FAIL_WINDOW_MS) { this.fails.delete(remote); return false; }
-    return f.count >= MAX_FAILS;
+    const now = this.now();
+    if (f.lockedUntil) {
+      if (now < f.lockedUntil) return true;
+      this.fails.delete(remote); // the lock is over: a fresh count
+      return false;
+    }
+    if (now - f.since > FAIL_WINDOW_MS) this.fails.delete(remote);
+    return false;
   }
 
   private fail(remote: string): void {
-    const f = this.fails.get(remote) ?? { count: 0, since: this.now() };
+    const now = this.now();
+    let f = this.fails.get(remote);
+    if (!f || now - f.since > FAIL_WINDOW_MS) f = { count: 0, since: now, lockedUntil: 0 };
     f.count++;
+    if (f.count >= MAX_FAILS && !f.lockedUntil) f.lockedUntil = now + LOCK_MS;
     this.fails.set(remote, f);
+    if (this.fails.size > MAX_TRACKED_ADDRESSES) {
+      for (const [addr, r] of this.fails) {
+        if (now - r.since > FAIL_WINDOW_MS && now >= r.lockedUntil) this.fails.delete(addr);
+      }
+    }
+
+    const g = this.global;
+    // A quiet window after the last global lockout ends the escalation.
+    if (this.lastGlobalLockEnd && now - this.lastGlobalLockEnd > FAIL_WINDOW_MS) {
+      this.globalLockouts = 0;
+      this.lastGlobalLockEnd = 0;
+    }
+    if (now - g.since > FAIL_WINDOW_MS) { g.count = 0; g.since = now; }
+    g.count++;
+    if (g.count >= GLOBAL_MAX_FAILS) {
+      this.globalLockouts++;
+      g.lockedUntil = now + Math.min(LOCK_MS * 2 ** (this.globalLockouts - 1), GLOBAL_LOCK_MAX_MS);
+      this.lastGlobalLockEnd = g.lockedUntil;
+    }
   }
 
   /** Returns a new session id, or null for a wrong password. */

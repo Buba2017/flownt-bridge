@@ -131,3 +131,61 @@ test('printer tokens never lock the admin login', () => {
   for (let i = 0; i < 10; i++) admin.check(bearer(`guess-${i}`, '127.0.0.1'));
   assert.ok(admin.locked('127.0.0.1'));
 });
+
+test('lockout lasts 10 minutes from the miss that completed it, not from the first miss', () => {
+  const MIN = 60_000;
+  let now = 0;
+  const admin = new AdminAuth('pw-123456', 7432, () => now);
+  for (let i = 0; i < 9; i++) admin.login('wrong', '5.6.7.8');
+  now = 9 * MIN;
+  assert.ok(!admin.locked('5.6.7.8'), '9 misses are not a lockout');
+  admin.login('wrong', '5.6.7.8'); // 10th miss at 9:00
+  assert.ok(admin.locked('5.6.7.8'));
+  now = 10 * MIN + 1_000; // 10:01 — the old code unlocked here (10 min after the first miss)
+  assert.ok(admin.locked('5.6.7.8'), 'still locked 10:01 after the first miss');
+  assert.equal(admin.login('pw-123456', '5.6.7.8'), null);
+  now = 18 * MIN + 59_000;
+  assert.ok(admin.locked('5.6.7.8'));
+  now = 19 * MIN + 1_000; // 10:01 after the lockout began
+  assert.ok(!admin.locked('5.6.7.8'));
+  assert.ok(admin.login('pw-123456', '5.6.7.8'), 'the right password works again');
+  // Misses spread over more than the window do not add up.
+  now = 30 * MIN;
+  for (let i = 0; i < 9; i++) admin.login('wrong', '9.9.9.9');
+  now = 40 * MIN + 1_000;
+  admin.login('wrong', '9.9.9.9');
+  assert.ok(!admin.locked('9.9.9.9'), 'the window restarted');
+});
+
+test('50 misses from any number of addresses lock everyone, with escalating duration', () => {
+  const MIN = 60_000;
+  let now = 0;
+  const admin = new AdminAuth('pw-123456', 7432, () => now);
+  const spray = (n: number, prefix: string) => { for (let i = 0; i < n; i++) admin.login('wrong', `${prefix}::${i}`); };
+  spray(49, '2001:db8:1');
+  assert.ok(!admin.locked('203.0.113.9'));
+  spray(1, '2001:db8:2');
+  assert.ok(admin.globalLocked());
+  assert.ok(admin.locked('203.0.113.9'), 'an address that never failed is locked too');
+  assert.equal(admin.login('pw-123456', '203.0.113.9'), null);
+  now = 10 * MIN + 1_000;
+  assert.ok(!admin.locked('203.0.113.9'), 'first global lockout: 10 min');
+  // Straight on: the second lockout lasts 20 min.
+  spray(50, '2001:db8:3');
+  assert.ok(admin.globalLocked());
+  now += 19 * MIN;
+  assert.ok(admin.globalLocked());
+  now += 1 * MIN + 1_000;
+  assert.ok(!admin.globalLocked());
+  assert.ok(admin.login('pw-123456', '203.0.113.9'));
+  // A quiet window ends the escalation: back to 10 min.
+  now += 11 * MIN;
+  spray(50, '2001:db8:4');
+  assert.ok(admin.globalLocked());
+  now += 10 * MIN + 1_000;
+  assert.ok(!admin.globalLocked());
+  // Bearer guesses count as well, and are refused while locked.
+  const bearer = (pw: string, address: string) => ({ headers: { authorization: `Bearer ${pw}` }, socket: { remoteAddress: address } });
+  for (let i = 0; i < 50; i++) admin.check(bearer('guess', `10.0.${i}.1`));
+  assert.ok(!admin.check(bearer('pw-123456', '10.9.9.9')));
+});
