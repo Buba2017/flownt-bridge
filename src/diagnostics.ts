@@ -56,9 +56,9 @@ export async function healthReport(states: Map<string, PrinterBridgeState>) {
       error: s?.error ?? null,
     };
   });
-  const { link, lastSyncAt, lastSyncError, pendingRemoval } = linkStatus();
+  const { link, lastSyncAt, lastSyncError, pendingRemoval, undecryptableSecrets } = linkStatus();
   const { outbox = null, ...providers } = await collectHealthProviders();
-  const degraded = printers.some(p => p.running && !p.connected) || !!lastSyncError || !!pendingRemoval;
+  const degraded = printers.some(p => p.running && !p.connected) || !!lastSyncError || !!pendingRemoval || undecryptableSecrets > 0;
   return {
     status: degraded ? 'degraded' : 'ok',
     bridge_version: BRIDGE_VERSION,
@@ -77,6 +77,8 @@ export async function healthReport(states: Map<string, PrinterBridgeState>) {
           pending_removal: pendingRemoval
             ? { printers: pendingRemoval.printerIds.length, since: pendingRemoval.since.toISOString(), confirmations: pendingRemoval.confirmations }
             : null,
+          /** Secrets Flownt delivers that this bridge cannot decrypt (> 0: pair the bridge again in Flownt). */
+          undecryptable_secrets: undecryptableSecrets,
         }
       : { paired: false },
     printers,

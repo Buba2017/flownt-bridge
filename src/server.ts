@@ -305,6 +305,7 @@ const TA = {
     linkedAs: (n: string) => `Mit Flownt gekoppelt als „${n}"`,
     lastSync: 'letzter Abgleich',
     alreadyPaired: (n: string) => `Diese Bridge ist bereits mit Flownt gekoppelt („${n}"). Das ist nur nötig, wenn sie in Flownt entfernt wurde — ein neuer Code ersetzt die Kopplung, Drucker und Access Codes bleiben erhalten.`,
+    undecryptable: (n: number) => `${n === 1 ? 'Ein Zugangscode konnte' : `${n} Zugangscodes konnten`} nicht entschlüsselt werden — Bridge in Flownt neu koppeln. Flownt hat sie für einen anderen Schlüssel dieser Bridge verschlüsselt (z. B. nach einer Neuinstallation); sie bleiben in Flownt erhalten, bis die Bridge sie lesen kann.`,
   },
   en: {
     missing: 'Access code missing',
@@ -342,6 +343,7 @@ const TA = {
     linkedAs: (n: string) => `Paired with Flownt as "${n}"`,
     lastSync: 'last sync',
     alreadyPaired: (n: string) => `This bridge is already paired with Flownt ("${n}"). Pairing again is only needed if it was removed in Flownt — a new code replaces the pairing, printers and access codes are kept.`,
+    undecryptable: (n: number) => `${n === 1 ? 'An access code' : `${n} access codes`} could not be decrypted — pair the bridge again in Flownt. Flownt encrypted them for a different key of this bridge (e.g. after a reinstall); they stay in Flownt until the bridge can read them.`,
   },
 } as const;
 function ta() { return TA[getLang()]; }
@@ -349,19 +351,22 @@ function ta() { return TA[getLang()]; }
 // Pairing state: prompt to pair, or show which Flownt bridge this is.
 function linkBanner(): string {
   const a = ta();
-  const { link, lastSyncAt, lastSyncError, pendingRemoval } = linkStatus();
+  const { link, lastSyncAt, lastSyncError, pendingRemoval, undecryptableSecrets } = linkStatus();
   if (!link) {
     return `<div class="card card-sm" style="margin-bottom:1rem;">
       <div style="font-weight:700;margin-bottom:0.35rem;">🔗 ${a.pairBanner}</div>
       <a href="/pair" class="btn">${a.pairTitle}</a></div>`;
   }
+  const unreadable = undecryptableSecrets > 0
+    ? `<div class="err-banner" style="max-width:960px;width:100%;">🔑 ${escAttr(a.undecryptable(undecryptableSecrets))} <a href="/pair" style="color:inherit;">${a.pairTitle} →</a></div>`
+    : '';
   const when = lastSyncAt ? lastSyncAt.toLocaleTimeString(getLang() === 'de' ? 'de-DE' : 'en-GB') : '–';
   const held = pendingRemoval
     ? `<div class="err-banner" style="max-width:960px;width:100%;">⚠ ${getLang() === 'de'
       ? `Flownt meldet ${pendingRemoval.printerIds.length} Drucker als entfernt. Zum Schutz vor Fehlern bleiben sie erhalten, bis sich das über mehrere Abgleiche (≥ 5 min) bestätigt.`
       : `Flownt reports ${pendingRemoval.printerIds.length} printers as removed. To guard against errors they are kept until repeated syncs (≥ 5 min) confirm it.`}</div>`
     : '';
-  return `<p class="hint" style="margin:0 0 1rem;">🔗 ${escAttr(a.linkedAs(link.name))} · ${a.lastSync}: ${when}${lastSyncError ? ` · ⚠ ${escAttr(lastSyncError)}` : ''}</p>${held}`;
+  return `<p class="hint" style="margin:0 0 1rem;">🔗 ${escAttr(a.linkedAs(link.name))} · ${a.lastSync}: ${when}${lastSyncError ? ` · ⚠ ${escAttr(lastSyncError)}` : ''}</p>${unreadable}${held}`;
 }
 
 function pairPage(error?: string): string {

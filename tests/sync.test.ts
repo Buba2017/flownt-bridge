@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { constants, createCipheriv, publicEncrypt, randomBytes } from 'node:crypto';
+import { constants, createCipheriv, generateKeyPairSync, publicEncrypt, randomBytes } from 'node:crypto';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,9 +12,9 @@ process.env.USERPROFILE = home;
 
 const { RemovalGuard, MIN_DURATION_MS } = await import('../src/link/removal-guard.js');
 const { addTombstone, pruneTombstones, takeTombstone, TOMBSTONE_TTL_MS } = await import('../src/link/tombstones.js');
-const { reconcile } = await import('../src/link/sync.js');
+const { reconcile, linkStatus, pendingAcks } = await import('../src/link/sync.js');
 const { handleAnnouncement, discoveredIp } = await import('../src/link/discovery.js');
-const { loadMultiConfig, needsAddress } = await import('../src/config.js');
+const { loadMultiConfig, saveMultiConfig, needsAddress } = await import('../src/config.js');
 const { publicKeyPem } = await import('../src/link/keys.js');
 
 test('guard: small removals apply at once, mass removals wait for 3 syncs over 5 minutes', () => {
@@ -165,6 +165,50 @@ test('a code delivered before its printer is parked and applied when the printer
   assert.equal(p4.adapterApiKey, 'newcode9');
 });
 
+test('a secret encrypted for another bridge key is counted, not acknowledged, and never applied', async () => {
+  seedConfig();
+  const { cb } = recorder();
+  const encryptFor = (key: string, plain: string) => publicEncrypt(
+    { key, padding: constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha256' }, Buffer.from(plain),
+  ).toString('base64');
+  // As after a reinstall: Flownt still holds the public key of the previous bridge-key.pem.
+  const { publicKey: strangerKey } = generateKeyPairSync('rsa', { modulusLength: 2048, publicKeyEncoding: { type: 'spki', format: 'pem' }, privateKeyEncoding: { type: 'pkcs8', format: 'pem' } });
+  const secrets: BridgeSyncResponse['secrets'] = [
+    { id: 'bad1', printer_id: 'f1', kind: 'access_code', ciphertext: encryptFor(strangerKey, 'stranger1') },
+    { id: 'bad2', printer_id: 'f2', kind: 'bambu_cloud_token', ciphertext: 'hyb1:' + Buffer.from('{"k":"AAAA","iv":"AAAA","ct":"AAAA"}').toString('base64') },
+    { id: 'good', printer_id: 'f3', kind: 'access_code', ciphertext: encryptFor(publicKeyPem(), 'fresh-f3') },
+  ];
+  const guard = new RemovalGuard(() => 0);
+  reconcile(response(PRINTERS, secrets), cb, guard);
+  const cfg = loadMultiConfig();
+  assert.equal(cfg.printers.find(p => p.flowntPrinterId === 'f1')!.adapterApiKey, 'code-f1', 'the old code is kept, not blanked');
+  assert.equal(cfg.printers.find(p => p.flowntPrinterId === 'f2')!.bambuCloudToken, undefined);
+  assert.equal(cfg.printers.find(p => p.flowntPrinterId === 'f3')!.adapterApiKey, 'fresh-f3', 'readable secrets still apply');
+  assert.ok(pendingAcks().includes('good'));
+  assert.ok(!pendingAcks().includes('bad1') && !pendingAcks().includes('bad2'), 'unreadable secrets are not acknowledged');
+  assert.equal(linkStatus().undecryptableSecrets, 2);
+  // Same delivery again (Flownt keeps sending un-acked secrets): still 2, logged only once.
+  reconcile(response(PRINTERS, secrets.slice(0, 2)), cb, guard);
+  assert.equal(linkStatus().undecryptableSecrets, 2);
+  // /healthz carries the count and reports degraded while it is > 0.
+  const { healthReport } = await import('../src/diagnostics.js');
+  const linked = loadMultiConfig();
+  linked.link = { bridgeId: 'b', bridgeToken: 'tok', name: 'bridge', pairedAt: new Date(0).toISOString() };
+  saveMultiConfig(linked);
+  try {
+    const health = await healthReport(new Map()) as { status: string; link: { undecryptable_secrets: number } };
+    assert.equal(health.link.undecryptable_secrets, 2);
+    assert.equal(health.status, 'degraded');
+  } finally {
+    delete linked.link;
+    saveMultiConfig(linked);
+  }
+  // After re-pairing Flownt re-encrypts for the new key: nothing left to count.
+  reconcile(response(PRINTERS, [{ id: 'new1', printer_id: 'f1', kind: 'access_code', ciphertext: encryptFor(publicKeyPem(), 'fresh-f1') }]), cb, guard);
+  assert.equal(linkStatus().undecryptableSecrets, 0);
+  assert.equal(loadMultiConfig().printers.find(p => p.flowntPrinterId === 'f1')!.adapterApiKey, 'fresh-f1');
+});
+
 test('a Bambu Cloud token arrives in the hybrid envelope and is stored on the printer', () => {
   seedConfig();
   const { cb, calls } = recorder();
@@ -188,7 +232,6 @@ test('a Bambu Cloud token arrives in the hybrid envelope and is stored on the pr
 // ── access codes from the Bambu Cloud device list ──────────────────────────────
 
 const { fillFromCloud, resetCloudLookups, CLOUD_LOOKUP_RETRY_MS } = await import('../src/link/cloud-codes.js');
-const { saveMultiConfig } = await import('../src/config.js');
 
 function seedWithNewPrinter() {
   seedConfig();
