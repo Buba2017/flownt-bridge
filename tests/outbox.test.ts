@@ -48,18 +48,47 @@ test('the outbox survives a restart', async () => {
   assert.equal(new Outbox(join(dir, 'outbox.json'), be.send, clock.now).stats().pending, 0);
 });
 
-test('4xx drops the entry (no poisoning), 408/429 are retried', async () => {
+test('400/401/413/422 are final; 403/404 (and 408/429) are retried with backoff', async () => {
   const dir = tempDir(), clock = new Clock(), be = new FakeBackend();
   const ob = new Outbox(join(dir, 'outbox.json'), be.send, clock.now);
-  be.respond = b => (b.source_job_id === 'bad' ? 401 : 429);
-  ob.enqueue('p1', 'P1', body('bad'));
-  ob.enqueue('p1', 'P1', body('busy'));
+  const status: Record<string, number> = { bad: 400, token: 401, big: 413, invalid: 422, plan: 403, gone: 404, busy: 429 };
+  be.respond = b => status[b.source_job_id!];
+  for (const id of Object.keys(status)) ob.enqueue('p1', 'P1', body(id));
   await ob.flush();
-  assert.deepEqual(ob.pending().map(e => e.body.source_job_id), ['busy']);
+  assert.deepEqual(ob.pending().map(e => e.body.source_job_id), ['plan', 'gone', 'busy']);
+  assert.deepEqual(ob.rejected().map(d => [d.body.source_job_id, d.status]), [['bad', 400], ['token', 401], ['big', 413], ['invalid', 422]]);
+  await ob.flush();
+  assert.equal(be.attempts('job_complete'), 7, 'not due yet (5 s backoff)');
   clock.t += 5_000;
-  be.respond = () => 200;
+  await ob.flush();
+  assert.equal(ob.pending().find(e => e.body.source_job_id === 'plan')?.attempts, 2);
+  clock.t += 10_000;
+  status.gone = 200; status.busy = 200; // printer re-created, backend no longer busy
+  await ob.flush();
+  assert.deepEqual(ob.pending().map(e => e.body.source_job_id), ['plan']);
+  assert.deepEqual(be.delivered().map(b => b.source_job_id), ['gone', 'busy']);
+});
+
+test('a 4xx that keeps coming back is given up after 14 days (dead letter), a plan restored before that delivers', async () => {
+  const dir = tempDir(), clock = new Clock(), be = new FakeBackend();
+  const ob = new Outbox(join(dir, 'outbox.json'), be.send, clock.now);
+  be.respond = () => 403;
+  ob.enqueue('p1', 'P1', body('a'));
+  ob.enqueue('p1', 'P1', body('b'));
+  await ob.flush();
+  // Retried for days (backoff capped at 5 min) without being dropped.
+  for (let i = 0; i < 20; i++) { clock.t += 5 * 60_000; await ob.flush(); }
+  assert.equal(ob.stats().pending, 2);
+  assert.equal(ob.stats().rejected, 0);
+  clock.t += 3 * 24 * 3_600_000;
+  be.respond = b => (b.source_job_id === 'a' ? 200 : 403);
+  await ob.flush();
+  assert.deepEqual(be.delivered().map(b => b.source_job_id), ['a'], 'plan back after 3 days: the job is booked');
+  clock.t += 11 * 24 * 3_600_000; // 14 days since enqueue
   await ob.flush();
   assert.equal(ob.stats().pending, 0);
+  assert.deepEqual(ob.rejected().map(d => [d.body.source_job_id, d.status]), [['b', 403]]);
+  assert.equal(new Outbox(join(dir, 'outbox.json'), be.send, clock.now).rejected().length, 1, 'kept on disk');
 });
 
 test('concurrent flushes from several printers send each entry once', async () => {
