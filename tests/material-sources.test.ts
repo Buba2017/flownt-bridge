@@ -86,10 +86,10 @@ const pending = (over: Partial<PendingMaterial> = {}): PendingMaterial => ({
   serial: 'S', jobIds: [], startedAt: 0, finishedAt: 0, fraction: null, mapping: [], activeSlot: null, amsSlots: [],
   fallback: [], ...over,
 });
-const body = (id: string): IngestBody => ({ auth_token: 'old', event_type: 'job_complete', source_job_id: id, contract_version: 3 });
+const body = (id: string): IngestBody => ({ auth_token: 'old', event_type: 'job_material', source_job_id: id, contract_version: 4 });
 const line: MaterialLine = { filamentIndex: 1, grams: 42, slotRef: { source: 'ams', value: 1 }, measureSource: 'bambu_cloud' };
 
-test('outbox: a job end waits for its material lookup and goes out with the result', async () => {
+test('outbox: a job_material entry waits for its lookup and goes out with the result', async () => {
   const dir = tempDir(), clock = new Clock(), be = new FakeBackend();
   const ob = new Outbox(join(dir, 'outbox.json'), be.send, clock.now);
   let calls = 0;
@@ -155,7 +155,7 @@ test('outbox: rejected events are kept, a rotated token is used', async () => {
   assert.equal(new Outbox(join(dir, 'outbox.json'), be.send, clock.now).rejected()[0].body.source_job_id, 'b', 'kept on disk');
 });
 
-test('terminal body defers a job without slicer weights; the enricher finds file or cloud', async () => {
+test('terminal body of a job without slicer weights is flagged material_pending; the enricher finds file or cloud', async () => {
   const { buildTerminalBody, materialEnricher } = await import('../src/bridge.js');
   const { cfg } = await import('./helpers/bridge.js');
   const session = {
@@ -174,9 +174,14 @@ test('terminal body defers a job without slicer weights; the enricher finds file
   assert.equal(direct.body.filament_weights?.[0].grams, 150);
   assert.equal(direct.body.filament_weights?.[0].measureSource, 'ams_remain');
 
-  // With a cloud source: deferred, the estimate kept as fallback.
+  // With a cloud source: sent at once without usage, flagged; the estimate kept as the
+  // fallback of the job_material lookup.
   const deferred = buildTerminalBody(cfg(), snap, end, null, { canRefetch: true, hasCloud: true });
   assert.ok(deferred.pending);
+  assert.equal(deferred.body.material_pending, true);
+  assert.equal(deferred.body.filament_weights, undefined);
+  assert.equal(deferred.body.material_unknown, undefined);
+  assert.equal(direct.body.material_pending, undefined, 'not flagged when sent with its usage');
   assert.equal(deferred.pending.fileUnreadable, false, 'the card is still tried once (X1C reprints report /data/)');
   assert.deepEqual(deferred.pending.jobIds, ['5538']);
   assert.equal(deferred.pending.cloudJob, false, 'task_id only = LAN job');
@@ -325,4 +330,61 @@ test('a LAN job never takes a cloud task by time: short print right after a long
   assert.equal((await enrich({ ...lan, cloudJob: true, printFile: 'Other Model' }) as { source: string }).source, 'Bambu Cloud', 'cloud job, title match within the window');
   // An entry written by an older bridge (no flag) keeps the old behaviour.
   assert.equal((await enrich({ ...lan, cloudJob: undefined }) as { source: string }).source, 'Bambu Cloud');
+});
+
+test('two phases: the job end goes out at once, the usage follows as job_material', async () => {
+  const { runSteps } = await import('./helpers/bridge.js');
+  const { CONTRACT_VERSION } = await import('../src/contract.js');
+  const { Outbox } = await import('../src/outbox.js');
+  const dir = tempDir(), be = new FakeBackend(), clock = new Clock();
+  const outbox = new Outbox(join(dir, 'outbox.json'), be.send, clock.now);
+  let refetches = 0;
+  const adapter = {
+    // First attempt fails (FTPS hiccup), the second reads the file.
+    refetchJobWeights: async () => (++refetches < 2
+      ? { kind: 'error' as const, message: 'timeout' }
+      : { kind: 'ok' as const, weights: [{ filamentIndex: 1, grams: 12.5, color: '#FFFFFF', slicerOrder: 0 }] }),
+  };
+  const run = (over: object) => () => ({ status: 'printing' as const, jobState: 'printing' as const, jobKey: 'task:9', printFile: 'Box', progressPct: 50, activeMqttSlot: 1, amsSlots: [slot(0, 1, 50, 'U2')], ...over });
+  const done = { status: 'idle' as const, jobState: 'finished' as const, jobResult: 'completed' as const, jobKey: 'task:9', printFile: 'Box', progressPct: 100, amsSlots: [slot(0, 1, 50, 'U2')] };
+  let awaitingAfterEnd = -1;
+  await runSteps([run({}), () => done, () => { awaitingAfterEnd = outbox.stats().awaitingMaterial; return done; }, () => done, () => done, () => done],
+    { dir, backend: be, clock, outbox, adapter });
+  const complete = be.delivered('job_complete');
+  assert.equal(complete.length, 1);
+  assert.equal(complete[0].material_pending, true);
+  assert.equal(complete[0].filament_weights, undefined);
+  assert.equal(complete[0].material_unknown, undefined);
+  assert.equal(awaitingAfterEnd, 1, '/healthz counts the open lookup');
+  const material = be.delivered('job_material');
+  assert.equal(material.length, 1);
+  assert.equal(material[0].source_job_id, complete[0].source_job_id);
+  assert.equal(material[0].contract_version, CONTRACT_VERSION);
+  assert.equal(material[0].print_file, 'Box');
+  assert.deepEqual(material[0].filament_weights?.map(l => [l.grams, l.slotRef.value, l.measureSource, l.tray_uuid]), [[12.5, 1, 'slicer_file', 'U2']]);
+  assert.ok(be.calls.findIndex(c => c.body.event_type === 'job_complete') < be.calls.findIndex(c => c.body.event_type === 'job_material'), 'job end first');
+  assert.equal(outbox.stats().awaitingMaterial, 0);
+  assert.equal(outbox.stats().pending, 0);
+});
+
+test('two phases: nothing found → job_material with material_unknown (or the RFID estimate)', async () => {
+  const { runSteps } = await import('./helpers/bridge.js');
+  const dir = tempDir(), be = new FakeBackend();
+  const adapter = { refetchJobWeights: async () => ({ kind: 'missing' as const }) };
+  const run = (over: object) => () => ({ status: 'printing' as const, jobState: 'printing' as const, jobKey: 'task:9', printFile: 'Box', progressPct: 50, ...over });
+  const done = { status: 'idle' as const, jobState: 'finished' as const, jobResult: 'completed' as const, jobKey: 'task:9', printFile: 'Box', progressPct: 100 };
+  await runSteps([run({}), () => done, () => done, () => done], { dir, backend: be, clock: new Clock(), adapter });
+  assert.equal(be.delivered('job_complete')[0].material_pending, true);
+  const [m] = be.delivered('job_material');
+  assert.equal(m.material_unknown, true);
+  assert.equal(m.filament_weights, undefined);
+
+  // With an RFID drop during the job: the estimate instead of the flag.
+  const dir2 = tempDir(), be2 = new FakeBackend();
+  const start = [slot(0, 1, 60, 'U2')], end = [slot(0, 1, 55, 'U2')];
+  await runSteps([run({ progressPct: 0, amsSlots: start }), run({ amsSlots: end }), () => ({ ...done, amsSlots: end }), () => done, () => done],
+    { dir: dir2, backend: be2, clock: new Clock(), adapter });
+  const [est] = be2.delivered('job_material');
+  assert.deepEqual(est.filament_weights?.map(l => [l.grams, l.measureSource]), [[50, 'ams_remain']]);
+  assert.equal(est.material_unknown, undefined);
 });

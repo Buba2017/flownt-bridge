@@ -13,7 +13,7 @@ import { cloudSourceFor } from './cloud-sources.js';
 import { uploadJobFile } from './job-files.js';
 import type { CloudTaskSource } from './bambu-cloud.js';
 
-/** How long a job end without usage figures waits for the file / cloud lookup. */
+/** How long the usage lookup of a job logged with `material_pending` keeps trying. */
 const MATERIAL_LOOKUP_MS = 30 * 60_000;
 /** A job without a file preview asks the cloud after this long (the file may still come). */
 const CLOUD_PREVIEW_AFTER_MS = 3 * 60_000;
@@ -176,8 +176,17 @@ export function slicerLines(
 
 export interface TerminalJob {
   body: IngestBody;
-  /** Set when the material is still to be looked up before sending. */
+  /** Set when the usage is still to be looked up: the body goes out at once with
+   *  `material_pending`, the lookup follows as a `job_material` event (materialBody). */
   pending?: PendingMaterial;
+}
+
+/** Body of the `job_material` event that delivers the usage of a job logged with `material_pending`. */
+export function materialBody(cfg: PrinterConfig, terminal: IngestBody): IngestBody {
+  return {
+    auth_token: cfg.flowntAuthToken, event_type: 'job_material', bridge_version: BRIDGE_VERSION, contract_version: CONTRACT_VERSION,
+    source_job_id: terminal.source_job_id, print_file: terminal.print_file,
+  };
 }
 
 /** Terminal event body for a finished/failed job, built from its session. */
@@ -235,8 +244,9 @@ export function buildTerminalBody(
     return { body };
   }
 
-  // No slicer weights yet: the file (still on the SD card) and the cloud task history are
-  // tried first, from the outbox.
+  // No slicer weights yet: the job end goes out now, flagged material_pending (the log is
+  // created as "material missing"); the file (still on the SD card) and the cloud task
+  // history are tried from the outbox and delivered as job_material.
   // Also for jobs the printer reports in its own storage: X1C reprints say /data/ while the
   // file is still on the SD card. The enricher marks the file unreadable after one miss.
   const canRefetch = lookup.canRefetch && !!s.printFile;
@@ -244,6 +254,7 @@ export function buildTerminalBody(
   const shareKnown = eventType === 'job_complete' || fraction != null;
   if (shareKnown && (canRefetch || (lookup.hasCloud && !!cfg.adapterSerial))) {
     const ids = s.jobIds ? [s.jobIds.taskId, s.jobIds.subtaskId, s.jobIds.jobId].filter((x): x is string => !!x) : [];
+    body.material_pending = true;
     return {
       body,
       pending: {
@@ -383,7 +394,10 @@ export async function runBridge(
         const { body, pending } = buildTerminalBody(cfg, snapshot, ended, lastEnergyWh, {
           canRefetch: typeof adapter.refetchJobWeights === 'function', hasCloud: cloudFor(getCfg()) != null,
         });
-        outbox.enqueue(cfg.id, cfg.name, body, pending);
+        // Two phases: the job end is sent right away; the usage lookup is its own entry
+        // that goes out as job_material after it (file / cloud, 30 min window).
+        const terminal = outbox.enqueue(cfg.id, cfg.name, body);
+        if (pending) outbox.enqueue(cfg.id, cfg.name, materialBody(cfg, body), pending, { after: terminal.id });
         tracker.endJob();
         if (pending) addEvent(cfg.id, 'info', `Materialverbrauch wird ermittelt (Druckdatei / Bambu Cloud): ${body.print_file ?? '–'}`);
         if (body.event_type === 'job_failed') {

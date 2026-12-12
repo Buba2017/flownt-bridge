@@ -70,3 +70,20 @@ test('concurrent flushes from several printers send each entry once', async () =
   await Promise.all([ob.flush(), ob.flush(), ob.flush()]);
   assert.equal(be.calls.length, 2);
 });
+
+test('an entry marked `after` another waits until that one is delivered', async () => {
+  const dir = tempDir(), clock = new Clock(), be = new FakeBackend();
+  const ob = new Outbox(join(dir, 'outbox.json'), be.send, clock.now);
+  be.respond = b => (b.event_type === 'job_complete' ? 503 : 200);
+  const end = ob.enqueue('p1', 'P1', body('a'));
+  ob.enqueue('p1', 'P1', { ...body('a'), event_type: 'job_material', filament_weights: [] }, undefined, { after: end.id });
+  await ob.flush();
+  assert.equal(be.attempts('job_material'), 0, 'material not sent before its job end');
+  clock.t += 5_000;
+  be.respond = () => 200;
+  await ob.flush();
+  assert.deepEqual(be.delivered().map(b => b.event_type), ['job_complete', 'job_material']);
+  // Survives a restart (the link is persisted).
+  const ob2 = new Outbox(join(dir, 'outbox.json'), be.send, clock.now);
+  assert.equal(ob2.stats().pending, 0);
+});
