@@ -43,7 +43,27 @@ detect_platform() {
     x86_64|amd64)  A="x64"   ;;
     *) say "${RED}Nicht unterstützte Architektur: $ARCH${NC}"; exit 1 ;;
   esac
+  [ "$PLATFORM" = "linux" ] && require_64bit_userland
   ASSET="flownt-bridge-${PLATFORM}-${A}"
+}
+
+# A 32-bit OS on a 64-bit CPU (Raspberry Pi OS 32-bit on a Pi 4/5) reports a 64-bit
+# kernel via uname -m, but cannot run the arm64 binary (systemd: status=203/EXEC).
+# Catch it here instead of installing a binary that never starts (review B-H2).
+require_64bit_userland() {
+  local BITS DPKG_ARCH
+  BITS="$(getconf LONG_BIT 2>/dev/null || true)"
+  DPKG_ARCH="$(dpkg --print-architecture 2>/dev/null || true)"
+  case "$BITS:$DPKG_ARCH" in
+    64:|64:arm64|64:amd64|:arm64|:amd64|:) return 0 ;;
+  esac
+  say "${RED}64-Bit-Betriebssystem nötig.${NC}"
+  say "  Der Prozessor bzw. Kernel ist 64-Bit ($ARCH), das installierte Betriebssystem aber 32-Bit"
+  say "  (getconf LONG_BIT: ${BITS:-?}, dpkg: ${DPKG_ARCH:-?}). Die fertige Binary ist 64-Bit und"
+  say "  würde hier nicht starten (systemd: status=203/EXEC)."
+  say "  Bitte ein 64-Bit-System installieren, z. B. ${BOLD}Raspberry Pi OS (64-bit)${NC}, und den"
+  say "  Installer danach erneut ausführen."
+  exit 1
 }
 
 # Pin one release for binary and checksums, so a release published in between cannot
