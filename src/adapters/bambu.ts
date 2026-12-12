@@ -332,16 +332,20 @@ async function walkSd(s: FtpsSession, dir: string, matches: (name: string) => bo
   return null;
 }
 
-// Connection timing. The requested values: reconnect backoff 5 s → 60 s; a connected
-// session without data is rebuilt after 90 s (a second client such as Bambu Handy/Studio
-// can take over the session — the old one stays open but receives nothing). While the
-// printer is in PREPARE (parsing the job) a reconnect can make the job fail with HMS
-// 0500-4003, so there we only rebuild a session that is clearly dead (3 min silent).
+// Connection timing (the v0.7.0 values). A1 / P1 have a single local MQTT connection
+// slot (BambuStudio#2404): a half-open session blocks it until the printer times it out,
+// so a fast reconnect loop (5 s) only fights with the previous session and the printer
+// stays "offline" longer — the backoff starts at 15 s and tops out at 2 min. P1 / A1 also
+// send only deltas while idle, so a connected session may legitimately stay quiet for
+// minutes; it is rebuilt only after 5 min without any frame (a second client such as
+// Bambu Handy/Studio can take the session over — the old one stays open but receives
+// nothing). While the printer is in PREPARE (parsing the job) a reconnect can make the
+// job fail with HMS 0500-4003, so there a session is never rebuilt sooner than that.
 export const BAMBU_TIMINGS = {
-  reconnectMinMs: 5_000,
-  reconnectMaxMs: 60_000,
-  silenceMs: 90_000,
-  prepareSilenceMs: 3 * 60_000,
+  reconnectMinMs: 15_000,
+  reconnectMaxMs: 120_000,
+  silenceMs: 5 * 60_000,
+  prepareSilenceMs: 5 * 60_000,
   watchdogTickMs: 15_000,
   /** Periodic full report request (catches anything a partial frame missed). */
   pushallIntervalMs: 10 * 60_000,

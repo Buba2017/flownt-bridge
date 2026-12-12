@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { BambuAdapter, BambuAdapterOptions } from '../src/adapters/bambu.js';
+import { BAMBU_TIMINGS, BambuAdapter, BambuAdapterOptions } from '../src/adapters/bambu.js';
 import { getEventLog } from '../src/events.js';
 import { startBroker, TestBroker, waitFor } from './helpers/broker.js';
 import { loadFrame } from './helpers/fixtures.js';
@@ -26,6 +26,13 @@ async function withAdapter(timings: BambuAdapterOptions['timings'], fn: (a: Bamb
     await broker.close();
   }
 }
+
+test('connection timings are the v0.7.0 values (A1/P1 single connection slot)', () => {
+  assert.equal(BAMBU_TIMINGS.reconnectMinMs, 15_000);
+  assert.equal(BAMBU_TIMINGS.reconnectMaxMs, 120_000);
+  assert.equal(BAMBU_TIMINGS.silenceMs, 5 * 60_000);
+  assert.ok(BAMBU_TIMINGS.prepareSilenceMs >= BAMBU_TIMINGS.silenceMs, 'never rebuild sooner while preparing');
+});
 
 test('connects, subscribes, asks for a full report and applies it', () => withAdapter({}, async (a, broker) => {
   assert.ok(broker.requests.some(r => r.info?.command === 'get_version'));
