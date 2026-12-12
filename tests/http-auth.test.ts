@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  AdminAuth, envAllowedOrigins, hostPolicy, isLoopbackAddress, isLoopbackBind, isSameOriginRequest,
-  normalizeOrigin, originPolicy, publicHostName, safeEqual,
+  AdminAuth, DEFAULT_ALLOWED_ORIGINS, envAllowedOrigins, hostPolicy, isLoopbackAddress, isLoopbackBind, isSameOriginRequest,
+  normalizeOrigin, normalizeOriginEntry, originMatches, originPolicy, publicHostName, safeEqual,
 } from '../src/http-auth.js';
 
 test('origin policy: defaults, local dev, env (new + legacy var) and saved extras', () => {
@@ -22,6 +22,44 @@ test('origin policy: defaults, local dev, env (new + legacy var) and saved extra
   assert.ok(!allowed('https://self.example'), 'saved origins are read per call');
   assert.deepEqual(envAllowedOrigins({ FLOWNT_CAMERA_ORIGINS: 'https://a.example, bogus, https://b.example/path' }), ['https://a.example']);
   assert.equal(normalizeOrigin('HTTPS://Flownt.Example/'), 'https://flownt.example');
+});
+
+test('placeholder origins: https only, one leading *, suffix with its own dot', () => {
+  const vercel = 'https://*-buba2017s-projects.vercel.app';
+  assert.equal(normalizeOriginEntry(' HTTPS://*-Buba2017s-projects.vercel.app/ '), vercel);
+  assert.equal(normalizeOriginEntry('https://*.example.com'), 'https://*.example.com');
+  for (const bad of ['http://*.example.com', 'https://*', 'https://*.com', 'https://*com', 'https://*.', 'https://a.*.example.com',
+    'https://*.*.example.com', 'https://*.example.com/path', 'https://*.example.com:8443', '*.example.com', 'https://*..example.com']) {
+    assert.equal(normalizeOriginEntry(bad), null, bad);
+  }
+  for (const hit of ['https://flownt-git-develop-buba2017s-projects.vercel.app', 'https://x-buba2017s-projects.vercel.app']) {
+    assert.ok(originMatches(vercel, hit), hit);
+  }
+  for (const miss of ['https://evil.com', 'http://flownt-git-develop-buba2017s-projects.vercel.app', 'https://x.vercel.app',
+    'https://-buba2017s-projects.vercel.app', 'https://buba2017s-projects.vercel.app', 'https://x-buba2017s-projects.vercel.app.evil.com']) {
+    assert.ok(!originMatches(vercel, miss), miss);
+  }
+  assert.ok(originMatches('https://*.example.com', 'https://a.b.example.com'));
+  assert.ok(!originMatches('https://*.example.com', 'https://example.com'));
+  assert.ok(!originMatches('https://*.example.com', 'https://a.example.com:8443'));
+  // Exact entries still compare exactly.
+  assert.ok(originMatches('https://flownt.example', 'https://flownt.example'));
+  assert.ok(!originMatches('https://flownt.example', 'https://x.flownt.example'));
+  assert.ok(DEFAULT_ALLOWED_ORIGINS.every(o => !o.includes('*')), 'no placeholder among the defaults');
+
+  // Through the environment and the saved list.
+  let saved: string[] = [];
+  const allowed = originPolicy(() => saved, { FLOWNT_ALLOWED_ORIGINS: `${vercel}, https://flownt.example` });
+  assert.ok(allowed('https://flownt-git-develop-buba2017s-projects.vercel.app'));
+  assert.ok(allowed('https://flownt.example'));
+  assert.ok(!allowed('https://x.vercel.app'));
+  assert.ok(!allowed('https://evil.com'));
+  assert.ok(!allowed('http://flownt-git-develop-buba2017s-projects.vercel.app'));
+  assert.ok(!allowed('https://preview.example.org'));
+  saved = ['https://*.example.org'];
+  assert.ok(allowed('https://preview.example.org'));
+  assert.ok(!allowed('https://example.org'));
+  assert.deepEqual(envAllowedOrigins({ FLOWNT_ALLOWED_ORIGINS: 'https://*.com, https://*.ok.example' }), ['https://*.ok.example']);
 });
 
 test('host policy blocks public names (DNS rebinding) but accepts local ones', () => {

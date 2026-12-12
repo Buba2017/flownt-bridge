@@ -20,7 +20,7 @@ import { CameraRelay } from './camera/relay.js';
 import { registerCameraRoutes } from './camera/routes.js';
 import {
   AdminAuth, CSRF_FIELD, bearerToken, hostName, hostPolicy, isLoopbackAddress, isLoopbackBind, publicHostName,
-  isSameOriginRequest, newSecret, normalizeOrigin, originPolicy, safeEqual,
+  isSameOriginRequest, newSecret, normalizeOriginEntry, originPolicy, safeEqual,
 } from './http-auth.js';
 import { createLogger } from './logger.js';
 import { buildDiagnosticsZip, healthReport, setBindFallback } from './diagnostics.js';
@@ -106,6 +106,8 @@ interface Tr {
   changeRole: string; labelTitle: string; labelPrinterLbl: string;
   labelNone: string; labelTest: string; labelReady: string; refresh: string;
   extSpool: string; extSpoolActive: string;
+  originsTitle: string; originsHint: string; originsPattern: string; originsPlaceholder: string;
+  originsInvalid: string; saveBtn: string; diagnosticsDownload: string;
 }
 
 const T: Record<BridgeLang, Tr> = {
@@ -178,6 +180,13 @@ const T: Record<BridgeLang, Tr> = {
     refresh: 'Aktualisieren',
     extSpool: 'Externe Spule',
     extSpoolActive: 'Aktiv — Filamentverbrauch wird der externen Spule zugeordnet.',
+    originsTitle: 'Weitere Flownt-Adressen',
+    originsHint: 'flownt.app ist immer erlaubt. Nutzt du eine eigene Flownt-Instanz im Browser (z. B. https://flownt.example.com), trage ihre Adresse hier ein — eine pro Zeile. Andere Webseiten können die Bridge nicht ansprechen.',
+    originsPattern: 'Platzhalter: genau ein * direkt nach https://, z. B. https://*-dein-team.vercel.app für Vorschau-Deployments oder https://*.example.com für alle Subdomains. Nur https; ein Platzhalter für eine ganze Endung (https://*.com) wird abgelehnt.',
+    originsPlaceholder: 'https://flownt.example.com\nhttps://*-dein-team.vercel.app',
+    originsInvalid: 'Ungültige Adresse',
+    saveBtn: 'Speichern',
+    diagnosticsDownload: 'Diagnosepaket herunterladen (ohne Tokens & Codes)',
   },
   en: {
     bridge: 'Flownt Bridge',
@@ -248,6 +257,13 @@ const T: Record<BridgeLang, Tr> = {
     refresh: 'Refresh',
     extSpool: 'External spool',
     extSpoolActive: 'Active — filament usage will be booked to the external spool.',
+    originsTitle: 'Additional Flownt addresses',
+    originsHint: 'flownt.app is always allowed. If you use your own Flownt instance in the browser (e.g. https://flownt.example.com), enter its address here — one per line. Other websites cannot talk to the bridge.',
+    originsPattern: 'Placeholder: exactly one * right after https://, e.g. https://*-your-team.vercel.app for preview deployments or https://*.example.com for all subdomains. https only; a placeholder for a whole ending (https://*.com) is refused.',
+    originsPlaceholder: 'https://flownt.example.com\nhttps://*-your-team.vercel.app',
+    originsInvalid: 'Invalid address',
+    saveBtn: 'Save',
+    diagnosticsDownload: 'Download diagnostics (no tokens or codes)',
   },
 } as const;
 
@@ -746,19 +762,18 @@ ${originsCard(cfg.allowedOrigins ?? [])}`);
 // Extra Flownt web addresses (e.g. a self-hosted instance) that may use label printing,
 // printer commands and the camera through this bridge.
 function originsCard(origins: string[], error?: string): string {
-  const de = getLang() === 'de';
+  const t = tr();
   return `<div class="card card-sm">
-  <h1>${de ? 'Weitere Flownt-Adressen' : 'Additional Flownt addresses'}</h1>
-  <p class="hint">${de
-    ? 'flownt.app ist immer erlaubt. Nutzt du eine eigene Flownt-Instanz im Browser (z. B. https://flownt.example.com), trage ihre Adresse hier ein — eine pro Zeile. Andere Webseiten können die Bridge nicht ansprechen.'
-    : 'flownt.app is always allowed. If you use your own Flownt instance in the browser (e.g. https://flownt.example.com), enter its address here — one per line. Other websites cannot talk to the bridge.'}</p>
+  <h1>${t.originsTitle}</h1>
+  <p class="hint">${t.originsHint}</p>
+  <p class="hint">${t.originsPattern}</p>
   ${error ? `<div class="err-banner">${escAttr(error)}</div>` : ''}
   <form method="POST" action="/settings/origins">
-    <textarea name="origins" rows="3" style="width:100%;background:#111;border:1px solid #333;border-radius:8px;padding:0.625rem 0.875rem;color:#e5e5e5;font-size:0.85rem;margin-bottom:0.75rem;" placeholder="https://flownt.example.com">${escAttr(origins.join('\n'))}</textarea>
-    <button class="btn btn-full" type="submit">${de ? 'Speichern' : 'Save'}</button>
+    <textarea name="origins" rows="3" style="width:100%;background:#111;border:1px solid #333;border-radius:8px;padding:0.625rem 0.875rem;color:#e5e5e5;font-size:0.85rem;margin-bottom:0.75rem;" placeholder="${escAttr(t.originsPlaceholder)}">${escAttr(origins.join('\n'))}</textarea>
+    <button class="btn btn-full" type="submit">${t.saveBtn}</button>
   </form>
   <hr class="sep"/>
-  <a href="/diagnostics.zip" class="btn btn-ghost btn-full">${de ? 'Diagnosepaket herunterladen (ohne Tokens & Codes)' : 'Download diagnostics (no tokens or codes)'}</a>
+  <a href="/diagnostics.zip" class="btn btn-ghost btn-full">${t.diagnosticsDownload}</a>
 </div>`;
 }
 
@@ -1419,16 +1434,17 @@ export function createApp(callbacks: ServerCallbacks, options: AppOptions = {}) 
   });
 
   // ── Allowed origins ─────────────────────────────────────────────────────────
+  // Exact origins or placeholders (https://*<suffix>), see normalizeOriginEntry.
 
   app.post('/settings/origins', (req, res) => {
     const lines = String((req.body as { origins?: string }).origins ?? '').split(/[\s,]+/).filter(Boolean);
     const origins: string[] = [];
     for (const line of lines) {
-      const o = normalizeOrigin(line);
+      const o = normalizeOriginEntry(line);
       if (!o) {
         return res.status(400).send(html(tr().settings, `<div class="topbar"><span class="logo">⬡ ${tr().bridge}</span>
           <div class="topbar-right"><a href="/setup" class="btn btn-ghost">${tr().cancel}</a></div></div>
-          ${originsCard(lines, `${getLang() === 'de' ? 'Ungültige Adresse' : 'Invalid address'}: ${line}`)}`));
+          ${originsCard(lines, `${tr().originsInvalid}: ${line}`)}`));
       }
       if (!origins.includes(o)) origins.push(o);
     }

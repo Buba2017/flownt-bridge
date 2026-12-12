@@ -37,11 +37,44 @@ export function normalizeOrigin(value: string): string | null {
   }
 }
 
-/** Extra origins from FLOWNT_ALLOWED_ORIGINS and the older FLOWNT_CAMERA_ORIGINS (comma-separated). */
+const PATTERN_PREFIX = 'https://*';
+/**
+ * A placeholder origin for hosts that change per deployment, e.g. Vercel previews
+ * (`https://*-buba2017s-projects.vercel.app`) or a wildcard subdomain (`https://*.example.com`).
+ * Only https, exactly one `*` right after the scheme, and the suffix starts with `.` or `-`
+ * and carries a dot of its own, so a pattern can never cover a whole top-level domain
+ * (`https://*.com`) or the bare scheme. Placeholders are never part of
+ * DEFAULT_ALLOWED_ORIGINS; they only come from the environment or the setup UI.
+ */
+const ORIGIN_PATTERN = /^https:\/\/\*([.-][a-z0-9-]*(?:\.[a-z0-9-]+)+)$/;
+
+/** An exact origin or a placeholder pattern in canonical form, or null if neither. */
+export function normalizeOriginEntry(value: string): string | null {
+  const v = value.trim().toLowerCase().replace(/\/+$/, '');
+  if (v.includes('*')) return ORIGIN_PATTERN.test(v) && !v.includes('..') ? v : null;
+  return normalizeOrigin(v);
+}
+
+export function isOriginPattern(entry: string): boolean {
+  return entry.startsWith(PATTERN_PREFIX);
+}
+
+/**
+ * Whether a normalized origin is covered by an entry: equal to an exact origin, or (for a
+ * placeholder) an https origin that ends with the suffix with at least one character in
+ * front of it.
+ */
+export function originMatches(entry: string, origin: string): boolean {
+  if (!isOriginPattern(entry)) return entry === origin;
+  const suffix = entry.slice(PATTERN_PREFIX.length);
+  return origin.startsWith('https://') && origin.endsWith(suffix) && origin.length > 'https://'.length + suffix.length;
+}
+
+/** Extra origins (exact or placeholder) from FLOWNT_ALLOWED_ORIGINS and the older FLOWNT_CAMERA_ORIGINS (comma-separated). */
 export function envAllowedOrigins(env: NodeJS.ProcessEnv = process.env): string[] {
   return [env.FLOWNT_ALLOWED_ORIGINS, env.FLOWNT_CAMERA_ORIGINS]
     .flatMap(v => (v ?? '').split(','))
-    .map(normalizeOrigin)
+    .map(normalizeOriginEntry)
     .filter((o): o is string => !!o);
 }
 
@@ -50,13 +83,13 @@ export function envAllowedOrigins(env: NodeJS.ProcessEnv = process.env): string[
  * (origins saved in the setup UI). `extra` is read per call, so UI changes apply at once.
  */
 export function originPolicy(extra: () => string[] = () => [], env: NodeJS.ProcessEnv = process.env) {
-  const fixed = new Set([...DEFAULT_ALLOWED_ORIGINS, ...envAllowedOrigins(env)]);
+  const fixed = [...DEFAULT_ALLOWED_ORIGINS, ...envAllowedOrigins(env)];
   return (origin: string | undefined): boolean => {
     if (!origin) return false;
     const o = normalizeOrigin(origin);
     if (!o) return false;
-    if (fixed.has(o) || LOCAL_HTTP_ORIGIN.test(o)) return true;
-    return extra().some(e => normalizeOrigin(e) === o);
+    if (LOCAL_HTTP_ORIGIN.test(o) || fixed.some(e => originMatches(e, o))) return true;
+    return extra().some(e => { const entry = normalizeOriginEntry(e); return !!entry && originMatches(entry, o); });
   };
 }
 

@@ -313,3 +313,31 @@ test('network bind without an admin password falls back to loopback and says so 
     await close(s3);
   }
 });
+
+test('placeholder origins can be saved in the setup UI and then pass CORS', async () => {
+  const preview = 'https://flownt-git-develop-buba2017s-projects.vercel.app';
+  assert.equal((await fetch(`${base}/api/version`, { headers: { Origin: preview } })).status, 403);
+  const token = csrfFrom(await (await fetch(`${base}/setup`)).text());
+  // Invalid patterns are refused as a whole.
+  for (const bad of ['https://*.com', 'http://*.example.com', 'https://*']) {
+    const res = await fetch(`${base}/settings/origins`, form({ _csrf: token, origins: `https://self.example\n${bad}` }));
+    assert.equal(res.status, 400, bad);
+    assert.match(await res.text(), /Invalid address/);
+  }
+  assert.equal(loadMultiConfig().allowedOrigins, undefined);
+  const ok = await fetch(`${base}/settings/origins`, form({ _csrf: token, origins: 'https://*-buba2017s-projects.vercel.app\nhttps://self.example' }));
+  assert.equal(ok.status, 302);
+  assert.deepEqual(loadMultiConfig().allowedOrigins, ['https://*-buba2017s-projects.vercel.app', 'https://self.example']);
+  const res = await fetch(`${base}/api/version`, { headers: { Origin: preview } });
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('access-control-allow-origin'), preview);
+  assert.equal((await fetch(`${base}/api/version`, { headers: { Origin: 'https://x.vercel.app' } })).status, 403);
+  assert.equal((await fetch(`${base}/api/version`, { headers: { Origin: 'https://evil.com' } })).status, 403);
+  // The saved list is shown again and the pattern is explained.
+  const page = await (await fetch(`${base}/setup`)).text();
+  assert.match(page, /https:\/\/\*-buba2017s-projects\.vercel\.app/);
+  assert.match(page, /Placeholder: exactly one \*/);
+  // Clean up for the following tests.
+  assert.equal((await fetch(`${base}/settings/origins`, form({ _csrf: token, origins: '' }))).status, 302);
+  assert.equal(loadMultiConfig().allowedOrigins, undefined);
+});
