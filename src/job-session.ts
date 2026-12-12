@@ -71,10 +71,23 @@ export type JobOutcomeValue = 'completed' | 'failed' | 'cancelled';
 export interface JobEnd {
   session: JobSession;
   outcome: JobOutcomeValue;
-  /** When the bridge saw the end (epoch ms). */
+  /** When the bridge saw the end (epoch ms); for an unseen end an estimate (see unseenEnd). */
   finishedAt: number;
   /** false: the job ended while the bridge was not watching (outcome inferred). */
   seen: boolean;
+}
+
+/**
+ * End of a job the bridge did not watch (it was down, or the printer already runs the
+ * next job): the real end is unknown, `now` only bounds it. The end is placed at the
+ * slicer's planned time after the start when that is earlier — a Pi that was off for
+ * 8 h must not turn a 1 h print into a 9 h one (cost, machine time).
+ */
+export function unseenEnd(s: JobSession, now: number): JobEnd {
+  const elapsed = Math.max(0, now - s.startedAt);
+  const planned = s.estimatedDurationMin != null && s.estimatedDurationMin > 0 ? s.estimatedDurationMin * 60_000 : null;
+  const duration = planned != null ? Math.min(elapsed, planned) : elapsed;
+  return { session: s, outcome: unseenOutcome(s), finishedAt: s.startedAt + duration, seen: false };
 }
 
 export class JobSessionStore {
@@ -151,7 +164,7 @@ export class JobTracker {
       if (snap.systemJob && (key == null || key === s.jobKey)) {
         // A routine right after a print: the printer still reports the print's ids, so
         // the key matches. The print is over; report it.
-        if (s.print) return { ended: { session: s, outcome: unseenOutcome(s), finishedAt: this.now(), seen: false } };
+        if (s.print) return { ended: unseenEnd(s, this.now()) };
         // A session an older bridge opened for the routine itself: dropped, no print log.
         this.endJob();
         return {};
@@ -163,7 +176,7 @@ export class JobTracker {
         return { ended: { session: s, outcome: outcomeOf(snap, s), finishedAt: this.now(), seen: true } };
       }
       // Another job is on the printer: ours ended while we were not looking.
-      return { ended: { session: s, outcome: unseenOutcome(s), finishedAt: this.now(), seen: false } };
+      return { ended: unseenEnd(s, this.now()) };
     }
     // Calibration and other printer routines are not prints.
     if (!isActive(snap) || key == null || snap.systemJob) return {};

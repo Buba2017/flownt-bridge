@@ -14,16 +14,21 @@ import { readJson, writeJsonAtomic } from './state-file.js';
 // bridge restarts. The backend books a job at most once per (printer, source_job_id),
 // so a resend after an unclear failure is safe.
 //
-// A 4xx (except 408 / 429) means the backend will never accept this body (bad token,
-// printer deleted, invalid body): the entry moves to a dead-letter list (visible in
-// /healthz, kept on disk) instead of blocking the queue. Before that, a rotated printer
+// Only 400 / 401 / 413 / 422 mean the backend will never accept this body (invalid body,
+// bad token, too large): such an entry moves to a dead-letter list (visible in /healthz,
+// kept on disk) instead of blocking the queue. Every other 4xx — 403 (plan limit), 404
+// (printer not found yet), 408, 429 — is retried with the same backoff as a 5xx, because
+// the cause is usually temporary (a plan lapsed for a few days, a printer re-created);
+// after 14 days it is given up and dead-lettered too. Before every send a rotated printer
 // token is picked up from the current config (`setTokenResolver`), so a token change in
 // Flownt no longer loses the job.
 //
-// Jobs without usage figures wait here before they are sent (`pendingMaterial`): the
+// Two-phase logging (contract 4): a job end without usage figures goes out at once with
+// `material_pending`, so the print log exists right away. The usage lookup is a second
+// entry (`job_material`, same source_job_id) that waits here (`pendingMaterial`): the
 // printer's enricher (bridge.ts) retries the print file and the Bambu Cloud task history
-// for a while; afterwards the job goes out with the RFID estimate or flagged
-// `material_unknown`.
+// for a while; afterwards it goes out with the RFID estimate or flagged `material_unknown`.
+// It is sent only after the job end it belongs to (`after`).
 
 export interface SendResult { status: number; data: unknown; text?: string }
 export type Sender = (body: IngestBody) => Promise<SendResult>;
@@ -40,6 +45,13 @@ export interface PendingMaterial {
   fileUnreadable: boolean;
   serial?: string;
   jobIds: string[];
+  /**
+   * The printer reported a cloud id (subtask_id / job_id) for this job, so the cloud task
+   * history has a record of it that may be matched by time. LAN jobs (task_id only) must
+   * not take a cloud task by time: a short calibration print right after a long cloud
+   * print got that print's grams. Absent in entries written by older bridges = true.
+   */
+  cloudJob?: boolean;
   startedAt: number;
   finishedAt: number;
   /** Share printed for failed/cancelled jobs (scales full-job weights), null if complete. */
@@ -68,6 +80,8 @@ export interface OutboxEntry {
   nextAttemptAt: number;
   lastError?: string;
   pendingMaterial?: PendingMaterial;
+  /** Id of the entry that must be delivered first (a job_material after its job end). */
+  after?: string;
 }
 
 export interface DeadLetter extends OutboxEntry {
@@ -96,7 +110,10 @@ export const defaultSender: Sender = async (body) => {
   return { status: res.status, data, text };
 };
 
-const isPermanent = (status: number) => status >= 400 && status < 500 && status !== 408 && status !== 429;
+/** Flownt will never accept this body: invalid, unauthenticated, too large, unprocessable. */
+const isFinal = (status: number) => status === 400 || status === 401 || status === 413 || status === 422;
+/** Other 4xx are retried, but not forever. */
+const RETRY_4XX_MAX_AGE_MS = 14 * 24 * 3_600_000;
 
 export class Outbox {
   private entries: OutboxEntry[];
@@ -138,11 +155,12 @@ export class Outbox {
     this.tokenFor = fn;
   }
 
-  /** Stores a terminal event durably (throws if it cannot be written). */
-  enqueue(printerId: string, printerName: string, body: IngestBody, pendingMaterial?: PendingMaterial): OutboxEntry {
+  /** Stores a job event durably (throws if it cannot be written). */
+  enqueue(printerId: string, printerName: string, body: IngestBody, pendingMaterial?: PendingMaterial, opts: { after?: string } = {}): OutboxEntry {
     const t = this.now();
     const entry: OutboxEntry = { id: randomUUID(), printerId, printerName, body, enqueuedAt: t, attempts: 0, nextAttemptAt: t };
     if (pendingMaterial) entry.pendingMaterial = pendingMaterial;
+    if (opts.after) entry.after = opts.after;
     this.entries.push(entry);
     try {
       this.persist();
@@ -226,6 +244,8 @@ export class Outbox {
   private async run(): Promise<void> {
     for (const entry of [...this.entries]) {
       if (entry.nextAttemptAt > this.now()) continue;
+      // The job end goes first; its material follows once the log exists.
+      if (entry.after && this.entries.some(e => e.id === entry.after)) continue;
       if (entry.pendingMaterial && !await this.enrich(entry)) continue;
       // A token rotated in Flownt since the job ended: send with the current one.
       const token = this.tokenFor(entry.printerId);
@@ -244,15 +264,21 @@ export class Outbox {
         const idHint = typeof id === 'string' ? ` (${id.slice(0, 8)}…)` : '';
         console.log(`[outbox] [${entry.printerName}] delivered ${label}${entry.attempts ? ` after ${entry.attempts} failed attempt(s)` : ''}`);
         if (entry.body.event_type === 'job_complete') addEvent(entry.printerId, 'success', `Drucklog erstellt${idHint}: ${entry.body.print_file ?? '–'}`);
+        else if (entry.body.event_type === 'job_material' && entry.body.filament_weights?.length) addEvent(entry.printerId, 'success', `Materialverbrauch in Flownt nachgetragen: ${entry.body.print_file ?? '–'}`);
         continue;
       }
-      if (result && isPermanent(result.status)) {
+      const fourxx = !!result && result.status >= 400 && result.status < 500;
+      const givenUp = fourxx && !isFinal(result!.status) && this.now() - entry.enqueuedAt >= RETRY_4XX_MAX_AGE_MS;
+      if (result && (isFinal(result.status) || givenUp)) {
         this.remove(entry);
         const response = (result.text ?? '').slice(0, 300);
         this.dead = [...this.dead, { ...entry, status: result.status, rejectedAt: this.now(), response }].slice(-MAX_DEAD_LETTERS);
         try { writeJsonAtomic(this.deadFile, this.dead); } catch (e) { console.error('[outbox] dead letters not saved:', (e as Error).message); }
-        console.error(`[outbox] [${entry.printerName}] ${label} rejected with ${result.status}, moved to ${this.deadFile}: ${response}`);
-        addEvent(entry.printerId, 'warn', `Job-Meldung von Flownt abgelehnt (${result.status}) — in der Bridge aufbewahrt, siehe /healthz`);
+        const why = givenUp ? `still rejected with ${result.status} after 14 days` : `rejected with ${result.status}`;
+        console.error(`[outbox] [${entry.printerName}] ${label} ${why}, moved to ${this.deadFile}: ${response}`);
+        addEvent(entry.printerId, 'warn', givenUp
+          ? `Job-Meldung seit 14 Tagen von Flownt abgelehnt (${result.status}) — aufgegeben, in der Bridge aufbewahrt (siehe /healthz)`
+          : `Job-Meldung von Flownt abgelehnt (${result.status}) — in der Bridge aufbewahrt, siehe /healthz`);
         continue;
       }
       entry.attempts++;

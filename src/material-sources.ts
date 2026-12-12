@@ -218,12 +218,20 @@ export function cloudTaskLines(
  * Usage estimate from the RFID remaining-% of each slot between the job's first and last
  * AMS state: (start − end) % × the spool's nominal weight. Only slots that kept the same
  * RFID spool and report a remaining value (Bambu spools) count. A job adopted mid-print
- * (start taken at p % progress, p < 50) is extrapolated to the whole job; later adoptions
- * give no estimate. Resolution is about 1 % of the spool (10 g on a 1 kg spool).
+ * (start taken at p % progress, p < 50) is extrapolated to the share of the job that was
+ * printed: `fraction` (1 for a completed job, the printed share for a failed/cancelled
+ * one), scaled by fraction / (fraction − p/100). With the share unknown (null) the drop
+ * goes out as measured — scaling an aborted job to the whole job overstated it. Later
+ * adoptions give no estimate. Resolution is about 1 % of the spool (10 g on 1 kg).
  */
-export function amsRemainLines(start: AmsSlot[] | undefined, end: AmsSlot[], startProgressPct = 0): MaterialLine[] {
+export function amsRemainLines(start: AmsSlot[] | undefined, end: AmsSlot[], startProgressPct = 0, fraction: number | null = 1): MaterialLine[] {
   if (!start?.length || !end.length || startProgressPct >= 50) return [];
-  const scale = startProgressPct > 0 ? 100 / (100 - startProgressPct) : 1;
+  let scale = 1;
+  if (startProgressPct > 0 && fraction != null) {
+    const observed = fraction - startProgressPct / 100;
+    if (observed <= 0) return []; // ended before the share we observed — nothing measurable
+    scale = fraction / observed;
+  }
   const lines: MaterialLine[] = [];
   for (const e of end) {
     if (!e.tray_uuid || !(e.remain >= 0)) continue;

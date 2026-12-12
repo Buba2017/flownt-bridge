@@ -83,6 +83,13 @@ export interface PrinterSnapshot {
   energyWhUsed?: number | null; // gemessener Energieverbrauch des Drucks in Wh (Zähler Ende − Start)
 }
 
+/**
+ * A configuration problem the adapter found that polling cannot fix (shown as the
+ * printer's error in the web UI, in both languages). `auth`: the printer refuses the
+ * access code.
+ */
+export interface AdapterFault { kind: 'auth'; message: { de: string; en: string } }
+
 export type PrinterCommand =
   | { type: 'pause' }
   | { type: 'resume' }
@@ -102,6 +109,8 @@ export interface Adapter {
   refetchJobWeights?(printFile: string, plateIndex: number | null): Promise<JobFileResult>;
   /** The print file downloaded for the current job since the last call (then cleared). */
   takeJobFile?(): JobFile | null;
+  /** A configuration problem that blocks the connection (wrong access code), null if none. */
+  getFault?(): AdapterFault | null;
   /** Ressourcen freigeben (MQTT-Client, Timer) — MUSS bei Config-Änderung/Löschen
    *  aufgerufen werden, sonst laufen alte Verbindungen als Geister weiter. */
   dispose?(): void;

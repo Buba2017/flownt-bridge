@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { BambuAdapter, BambuAdapterOptions } from '../src/adapters/bambu.js';
+import { AUTH_FAULT, BAMBU_TIMINGS, BambuAdapter, BambuAdapterOptions } from '../src/adapters/bambu.js';
 import { getEventLog } from '../src/events.js';
 import { startBroker, TestBroker, waitFor } from './helpers/broker.js';
 import { loadFrame } from './helpers/fixtures.js';
@@ -26,6 +26,13 @@ async function withAdapter(timings: BambuAdapterOptions['timings'], fn: (a: Bamb
     await broker.close();
   }
 }
+
+test('connection timings are the v0.7.0 values (A1/P1 single connection slot)', () => {
+  assert.equal(BAMBU_TIMINGS.reconnectMinMs, 15_000);
+  assert.equal(BAMBU_TIMINGS.reconnectMaxMs, 120_000);
+  assert.equal(BAMBU_TIMINGS.silenceMs, 5 * 60_000);
+  assert.ok(BAMBU_TIMINGS.prepareSilenceMs >= BAMBU_TIMINGS.silenceMs, 'never rebuild sooner while preparing');
+});
 
 test('connects, subscribes, asks for a full report and applies it', () => withAdapter({}, async (a, broker) => {
   assert.ok(broker.requests.some(r => r.info?.command === 'get_version'));
@@ -101,3 +108,31 @@ test('a late error from a torn-down client does not crash the process', () => wi
   (a as any).teardownClient();
   assert.doesNotThrow(() => old.emit('error', new Error('late socket error')));
 }));
+
+test('wrong access code: reported once, backoff at its maximum, retried quietly', async () => {
+  const broker = await startBroker({ accept: (user, pw) => user === 'bblp' && pw === 'right' });
+  const id = `p-${Math.random().toString(36).slice(2)}`;
+  const a = new BambuAdapter('192.0.2.1', SERIAL, 'wrong', id, {
+    brokerUrl: broker.url, fetchFiles: false, timings: { reconnectMinMs: 20, reconnectMaxMs: 120, watchdogTickMs: 25 },
+  });
+  let ok: BambuAdapter | null = null;
+  try {
+    await waitFor(() => a.getFault(), 3_000, 'fault');
+    assert.deepEqual(a.getFault(), AUTH_FAULT);
+    assert.equal((a as any).reconnectDelayMs, 120, 'backoff jumped to the maximum');
+    assert.equal((await a.getSnapshot()).status, 'offline');
+    await waitFor(() => broker.authAttempts() >= 3, 3_000, 'keeps retrying');
+    const events = getEventLog(id);
+    assert.equal(events.filter(e => e.msg.includes('Access Code')).length, 1, 'one event, not one per attempt');
+    assert.equal(events.filter(e => e.msg.includes('MQTT-Fehler')).length, 0);
+
+    // The right code (new adapter after a config change) connects and carries no fault.
+    ok = new BambuAdapter('192.0.2.1', SERIAL, 'right', `${id}-ok`, { brokerUrl: broker.url, fetchFiles: false, timings: { reconnectMinMs: 20, reconnectMaxMs: 120, watchdogTickMs: 25 } });
+    await waitFor(() => pushalls(broker) >= 1, 3_000, 'connected with the right code');
+    assert.equal(ok.getFault(), null);
+  } finally {
+    a.dispose();
+    ok?.dispose();
+    await broker.close();
+  }
+});

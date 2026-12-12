@@ -118,3 +118,16 @@ test('printer routines (calibration after setup) are no print jobs', async () =>
   const stopped = u.observe({ ...real, systemJob: true, printFile: 'auto_cali.gcode' }, null).ended;
   assert.equal(stopped?.outcome, 'cancelled');
 });
+
+test('the plate index belongs to the job: reset at a new print, not inherited from the cached gcode_file', async () => {
+  const a = adapter();
+  a.handleMessage(json(loadFrame('x2d', 'job-start-extruder-change'))); // gcode_file …/plate_4.gcode
+  assert.equal((await a.getSnapshot()).plateIndex, 4);
+  a.handleMessage(JSON.stringify({ print: { command: 'push_status', gcode_state: 'FINISH' } }));
+  assert.equal((await a.getSnapshot()).plateIndex, 4, 'kept for the finished job (refetch after the end)');
+  // Next job starts with a partial frame without gcode_file: plate unknown, not 4.
+  a.handleMessage(JSON.stringify({ print: { command: 'push_status', gcode_state: 'RUNNING', task_id: '8719', subtask_name: 'Next' } }));
+  assert.equal((await a.getSnapshot()).plateIndex, null);
+  a.handleMessage(JSON.stringify({ print: { command: 'push_status', gcode_file: '/data/Metadata/plate_2.gcode' } }));
+  assert.equal((await a.getSnapshot()).plateIndex, 2);
+});

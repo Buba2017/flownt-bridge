@@ -20,6 +20,8 @@ export interface FakeFtps {
   commands: string[];
   /** Fault for the n-th RETR (0-based) — or for all when set to a function returning one. */
   fault: (retrIndex: number, path: string) => Fault | undefined;
+  /** Delay before each LIST/NLST answers (a slow printer with a big card). */
+  listDelayMs: number;
   close(): Promise<void>;
 }
 
@@ -31,7 +33,7 @@ export async function startFakeFtps(files: Record<string, Buffer>): Promise<Fake
   const sockets = new Set<net.Socket>();
   const servers = new Set<net.Server>();
   let retrCount = 0;
-  const api: FakeFtps = { port: 0, commands, fault: () => undefined, close: async () => {} };
+  const api: FakeFtps = { port: 0, commands, fault: () => undefined, listDelayMs: 0, close: async () => {} };
 
   const listing = (dir: string) => {
     const prefix = dir.endsWith('/') ? dir : `${dir}/`;
@@ -93,6 +95,7 @@ export async function startFakeFtps(files: Record<string, Buffer>): Promise<Fake
               payload = l == null ? null : Buffer.from(cmd === 'NLST' ? l.split('\r\n').filter(Boolean).map(x => x.split(' ').pop()).join('\r\n') : l);
             }
             if (!payload || !pending) { say('550 Failed to open file.'); break; }
+            if (cmd !== 'RETR' && api.listDelayMs > 0) await new Promise(r => setTimeout(r, api.listDelayMs));
             say('150 Opening BINARY mode data connection.');
             const ds = await pending;
             if (fault === 'stall') { ds.write(payload.subarray(0, Math.floor(payload.length / 2))); break; }

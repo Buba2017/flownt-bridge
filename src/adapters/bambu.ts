@@ -1,5 +1,5 @@
 import mqtt from 'mqtt';
-import { Adapter, AmsHumidityUnit, AmsSlot, AmsUnitInfo, FilamentWeight, HmsAlert, JobFile, JobFileResult, JobIds, JobResult, JobState, PrinterCommand, PrinterSnapshot, PrinterStatus } from './types.js';
+import { Adapter, AdapterFault, AmsHumidityUnit, AmsSlot, AmsUnitInfo, FilamentWeight, HmsAlert, JobFile, JobFileResult, JobIds, JobResult, JobState, PrinterCommand, PrinterSnapshot, PrinterStatus } from './types.js';
 import { extractPlatePreview, parseFileBuffer, parseSlicePrediction } from './bambu-file-parser.js';
 import { DirEntry, FtpsError, FtpsOptions, FtpsSession, ftpsPausedUntil, withFtps } from './ftps.js';
 import { addEvent } from '../events.js';
@@ -192,6 +192,28 @@ export function activeTrayFromExtruder(dev: BambuPrint['device']): number | unde
   return unit * 4 + slot;
 }
 
+/**
+ * Active tray of the merged state. `ams.tray_now` is the printer's own global tray
+ * number and the value every frame can carry; the `device.extruder` block is only part
+ * of full reports and stays in the merged state as a cache. On single-nozzle printers
+ * (one extruder entry, or none) tray_now is therefore authoritative: a partial frame
+ * `{ams:{tray_now:"254"}}` after a swap to the external spool must not lose against a
+ * cached `snow` of the AMS slot used before (v0.10.0 regression: the external spool box
+ * never appeared). Only dual-nozzle printers need the extruder block, because their
+ * tray_now holds the slot within the unit (H2C: tray_now "2" for B3). Even there a cached
+ * "no tray" (255) never overrides a tray_now that is unambiguous in the global encoding
+ * (external spool 254, AMS HT 128+).
+ */
+export function activeTray(st: BambuPrint): number | undefined {
+  const trayNow = toInt(st.ams?.tray_now);
+  const info = st.device?.extruder?.info;
+  const dualNozzle = Array.isArray(info) && info.length > 1;
+  if (!dualNozzle) return trayNow ?? activeTrayFromExtruder(st.device);
+  const fromExtruder = activeTrayFromExtruder(st.device);
+  if ((fromExtruder == null || fromExtruder === 255) && trayNow != null && trayNow >= 128 && trayNow <= 254) return trayNow;
+  return fromExtruder ?? trayNow;
+}
+
 function normalizeColor(raw?: string): string {
   if (!raw) return '#888888';
   // Bambu sendet "0xFFAA00FF" (mit Alpha) oder "0xFFAA00" → "#FFAA00"
@@ -290,13 +312,21 @@ const FETCH_RETRY_MS = 2 * 60_000;
 
 const isMissing = (e: unknown) => e instanceof FtpsError && e.code === 550;
 
+/** Upper bound for one search of the SD card (all folder listings together). */
+export const SD_WALK_BUDGET_MS = 3 * 60_000;
+
 /**
  * Searches the SD card for the print file (depth and noise folders limited, so large
  * cards stay cheap). Uses our own client's LIST: basic-ftp gets 522 on X1C/X2D/H2C.
+ * Each LIST has its own FTPS deadline; the search as a whole stops at `until` (epoch ms)
+ * with a permanent error, so a huge card does not keep the session busy for good.
  */
-async function walkSd(s: FtpsSession, dir: string, matches: (name: string) => boolean, depth: number): Promise<string | null> {
+export async function walkSd(
+  s: FtpsSession, dir: string, matches: (name: string) => boolean, depth: number, until = Date.now() + SD_WALK_BUDGET_MS,
+): Promise<string | null> {
   const MAX_DEPTH = 3;
   const SKIP_DIRS = new Set(['timelapse', 'ipcam', 'logger', 'log', 'cache', 'model']);
+  if (Date.now() > until) throw new FtpsError(`SD card search exceeded its budget of ${Math.round(SD_WALK_BUDGET_MS / 60_000)} min`, undefined, true);
   let entries: DirEntry[];
   try { entries = await s.list(dir); } catch (e) { if (isMissing(e)) return null; throw e; }
   const file = entries.find(e => !e.isDir && matches(e.name));
@@ -304,22 +334,26 @@ async function walkSd(s: FtpsSession, dir: string, matches: (name: string) => bo
   if (depth >= MAX_DEPTH) return null;
   for (const e of entries) {
     if (!e.isDir || e.name.startsWith('.') || SKIP_DIRS.has(e.name.toLowerCase())) continue;
-    const found = await walkSd(s, joinPath(dir, e.name), matches, depth + 1);
+    const found = await walkSd(s, joinPath(dir, e.name), matches, depth + 1, until);
     if (found) return found;
   }
   return null;
 }
 
-// Connection timing. The requested values: reconnect backoff 5 s → 60 s; a connected
-// session without data is rebuilt after 90 s (a second client such as Bambu Handy/Studio
-// can take over the session — the old one stays open but receives nothing). While the
-// printer is in PREPARE (parsing the job) a reconnect can make the job fail with HMS
-// 0500-4003, so there we only rebuild a session that is clearly dead (3 min silent).
+// Connection timing (the v0.7.0 values). A1 / P1 have a single local MQTT connection
+// slot (BambuStudio#2404): a half-open session blocks it until the printer times it out,
+// so a fast reconnect loop (5 s) only fights with the previous session and the printer
+// stays "offline" longer — the backoff starts at 15 s and tops out at 2 min. P1 / A1 also
+// send only deltas while idle, so a connected session may legitimately stay quiet for
+// minutes; it is rebuilt only after 5 min without any frame (a second client such as
+// Bambu Handy/Studio can take the session over — the old one stays open but receives
+// nothing). While the printer is in PREPARE (parsing the job) a reconnect can make the
+// job fail with HMS 0500-4003, so there a session is never rebuilt sooner than that.
 export const BAMBU_TIMINGS = {
-  reconnectMinMs: 5_000,
-  reconnectMaxMs: 60_000,
-  silenceMs: 90_000,
-  prepareSilenceMs: 3 * 60_000,
+  reconnectMinMs: 15_000,
+  reconnectMaxMs: 120_000,
+  silenceMs: 5 * 60_000,
+  prepareSilenceMs: 5 * 60_000,
   watchdogTickMs: 15_000,
   /** Periodic full report request (catches anything a partial frame missed). */
   pushallIntervalMs: 10 * 60_000,
@@ -327,6 +361,16 @@ export const BAMBU_TIMINGS = {
   noDataWarnMs: 60_000,
 };
 export type BambuTimings = typeof BAMBU_TIMINGS;
+
+/** The printer refused the access code (MQTT connack rc 4/5, MQTT 5: 134/135). */
+export const AUTH_FAULT: AdapterFault = {
+  kind: 'auth',
+  message: {
+    de: 'Access Code falsch (Drucker-Display → Einstellungen → Netzwerk)',
+    en: 'Wrong access code (printer display → Settings → Network)',
+  },
+};
+const AUTH_REFUSED_CODES = new Set([4, 5, 134, 135]);
 
 /** Test hooks; production code passes none. */
 export interface BambuAdapterOptions {
@@ -386,6 +430,10 @@ export class BambuAdapter implements Adapter {
   private plateIndex: number | undefined; // from gcode_file ".../plate_<n>.gcode"
   private lastHumSig = ''; // fuer ein Log nur bei Aenderung der AMS-Feuchte
   private disposed = false;
+  // Set once the printer refuses the access code; cleared by the next successful connect.
+  private fault: AdapterFault | null = null;
+
+  getFault(): AdapterFault | null { return this.fault; }
 
   constructor(ip: string, serial: string, accessCode: string, printerId = '', opts: BambuAdapterOptions = {}) {
     this.ip = ip.replace(/^https?:\/\//, '');
@@ -502,6 +550,7 @@ export class BambuAdapter implements Adapter {
 
     client.on('connect', () => {
       this.connected = true;
+      this.fault = null;
       this.reconnectDelayMs = this.t.reconnectMinMs;
       this.connectedAt = this.lastMessageAt = Date.now();
       this.gotDataSinceConnect = false;
@@ -525,6 +574,18 @@ export class BambuAdapter implements Adapter {
 
     client.on('error', err => {
       this.markOffline();
+      if (AUTH_REFUSED_CODES.has((err as { code?: number }).code ?? -1)) {
+        // Wrong access code: the printer refuses the session. Retrying faster cannot
+        // help, so the backoff goes to its maximum at once, and the problem is reported
+        // once (not per attempt — the event ring used to fill up with "MQTT-Fehler").
+        this.reconnectDelayMs = this.t.reconnectMaxMs;
+        if (!this.fault) {
+          this.fault = AUTH_FAULT;
+          console.error(`[bambu] ${this.ip}: access code refused (${err.message}) — check it on the printer display (Settings → Network)`);
+          addEvent(this.printerId, 'warn', AUTH_FAULT.message.de);
+        }
+        return;
+      }
       console.error('[bambu] MQTT error:', err.message);
       // "connack timeout": Drucker antwortet auf den Verbindungswunsch nicht — am A1/P1
       // typischerweise, weil der einzige lokale Slot (noch) belegt ist.
@@ -619,6 +680,10 @@ export class BambuAdapter implements Adapter {
       // Mapping is job state: a print without its own mapping (external spool!) must not
       // inherit the previous print's mapping, or its usage is booked to that AMS slot.
       if (!Array.isArray(p.mapping)) delete this.state.mapping;
+      // The plate is job state as well: a cached gcode_file of the previous job would
+      // pick its plate (and its weights) for this one.
+      if (typeof p.gcode_file !== 'string') delete this.state.gcode_file;
+      this.plateIndex = undefined;
       this.stopRequested = false;
       this.requestPushall(); // full state at print start (mapping, AMS)
     }
@@ -649,9 +714,11 @@ export class BambuAdapter implements Adapter {
     const st = this.state as BambuPrint;
     const prev = this.snapshot;
     const ams = st.ams;
-    const trayNow = toInt(ams?.tray_now);
-    const layerNum = toInt(st.layer_num ?? st['3D']?.layer_num);
-    const totalLayers = toInt(st.total_layer_num ?? st['3D']?.total_layer_num);
+    // 3D.layer_num first: at a job start the top-level layer_num still shows the previous
+    // job's last layer (captured 29/29 at 0 %) while 3D.layer_num is already 0. With the
+    // stale value a job failing at 1 % would count as fully printed.
+    const layerNum = toInt(st['3D']?.layer_num ?? st.layer_num);
+    const totalLayers = toInt(st['3D']?.total_layer_num ?? st.total_layer_num);
     const startS = toInt(st.gcode_start_time);
     return {
       status,
@@ -671,7 +738,7 @@ export class BambuAdapter implements Adapter {
       tempBed: num(st.bed_temper) ?? undefined,
       etaSec: num(st.mc_remaining_time) != null ? num(st.mc_remaining_time)! * 60 : undefined,
       amsSlots: ams?.ams ? parseAmsSlots(ams) : undefined,
-      activeMqttSlot: activeTrayFromExtruder(st.device) ?? trayNow,
+      activeMqttSlot: activeTray(st),
       jobState: gcodeState !== undefined ? mapJobState(gcodeState) : prev.jobState,
       hms: Array.isArray(st.hms) ? parseHms(st.hms) : undefined,
       printError: typeof st.print_error === 'number' ? formatPrintError(st.print_error) : undefined,

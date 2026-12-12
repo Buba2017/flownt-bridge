@@ -1,4 +1,4 @@
-import { loadMultiConfig, PrinterConfig } from './config.js';
+import { BridgeLang, loadMultiConfig, PrinterConfig } from './config.js';
 import type { PrinterBridgeState } from './server.js';
 import { Adapter, AmsSlot, FilamentWeight, PrinterSnapshot } from './adapters/types.js';
 import { CONTRACT_VERSION, EventType, IngestBody, MaterialLine } from './contract.js';
@@ -13,7 +13,7 @@ import { cloudSourceFor } from './cloud-sources.js';
 import { uploadJobFile } from './job-files.js';
 import type { CloudTaskSource } from './bambu-cloud.js';
 
-/** How long a job end without usage figures waits for the file / cloud lookup. */
+/** How long the usage lookup of a job logged with `material_pending` keeps trying. */
 const MATERIAL_LOOKUP_MS = 30 * 60_000;
 /** A job without a file preview asks the cloud after this long (the file may still come). */
 const CLOUD_PREVIEW_AFTER_MS = 3 * 60_000;
@@ -59,6 +59,14 @@ export interface BridgeDeps {
   currentConfig?: () => PrinterConfig;
   /** How long a poll waits for the shared outbox before it pushes status (real time). */
   flushWaitMs?: number;
+  /** UI language for adapter faults shown as the printer's error (default: the config). */
+  language?: () => BridgeLang;
+}
+
+/** The adapter's configuration fault (e.g. a refused access code) as the UI error text. */
+function faultMessage(adapter: Adapter, lang: BridgeLang): string | null {
+  const fault = adapter.getFault?.();
+  return fault ? fault.message[lang] : null;
 }
 
 /** A poll waits this long for job ends to go out first, then pushes status anyway. */
@@ -168,8 +176,17 @@ export function slicerLines(
 
 export interface TerminalJob {
   body: IngestBody;
-  /** Set when the material is still to be looked up before sending. */
+  /** Set when the usage is still to be looked up: the body goes out at once with
+   *  `material_pending`, the lookup follows as a `job_material` event (materialBody). */
   pending?: PendingMaterial;
+}
+
+/** Body of the `job_material` event that delivers the usage of a job logged with `material_pending`. */
+export function materialBody(cfg: PrinterConfig, terminal: IngestBody): IngestBody {
+  return {
+    auth_token: cfg.flowntAuthToken, event_type: 'job_material', bridge_version: BRIDGE_VERSION, contract_version: CONTRACT_VERSION,
+    source_job_id: terminal.source_job_id, print_file: terminal.print_file,
+  };
 }
 
 /** Terminal event body for a finished/failed job, built from its session. */
@@ -197,6 +214,9 @@ export function buildTerminalBody(
   body.started_at = new Date(s.startedAt).toISOString();
   body.finished_at = new Date(end.finishedAt).toISOString();
   if (s.estimatedDurationMin != null) body.estimated_duration_min = s.estimatedDurationMin;
+  // The bridge did not watch the end: finished_at / duration_min are estimates capped at
+  // the planned time (see unseenEnd); Flownt notes that on the print log.
+  if (!end.seen) body.finished_unseen = true;
   body.outcome = end.outcome;
   if (s.lastProgressPct != null) body.last_progress_pct = s.lastProgressPct;
   if (eventType === 'job_failed') body.failure_reason = failureReason(s);
@@ -210,8 +230,9 @@ export function buildTerminalBody(
   const fraction = eventType === 'job_failed' ? printedFraction(s) : null;
   if (eventType === 'job_failed' && fraction === 0) return { body }; // nothing printed
 
-  // The RFID remaining-% drop: the last resort after slicer weights, file and cloud.
-  const fallback = amsRemainLines(s.amsSlotsAtStart, jobSlots, s.amsStartProgressPct ?? 0);
+  // The RFID remaining-% drop: the last resort after slicer weights, file and cloud. A
+  // completed job printed everything (share 1); a failed one the share reached.
+  const fallback = amsRemainLines(s.amsSlotsAtStart, jobSlots, s.amsStartProgressPct ?? 0, eventType === 'job_complete' ? 1 : fraction);
   if (s.parsedFilamentWeights.length) {
     if (eventType === 'job_complete' || fraction != null) {
       body.filament_weights = slicerLines(s.parsedFilamentWeights, ctx, fraction, (t, m) => addEvent(cfg.id, t, m));
@@ -223,8 +244,9 @@ export function buildTerminalBody(
     return { body };
   }
 
-  // No slicer weights yet: the file (still on the SD card) and the cloud task history are
-  // tried first, from the outbox.
+  // No slicer weights yet: the job end goes out now, flagged material_pending (the log is
+  // created as "material missing"); the file (still on the SD card) and the cloud task
+  // history are tried from the outbox and delivered as job_material.
   // Also for jobs the printer reports in its own storage: X1C reprints say /data/ while the
   // file is still on the SD card. The enricher marks the file unreadable after one miss.
   const canRefetch = lookup.canRefetch && !!s.printFile;
@@ -232,12 +254,14 @@ export function buildTerminalBody(
   const shareKnown = eventType === 'job_complete' || fraction != null;
   if (shareKnown && (canRefetch || (lookup.hasCloud && !!cfg.adapterSerial))) {
     const ids = s.jobIds ? [s.jobIds.taskId, s.jobIds.subtaskId, s.jobIds.jobId].filter((x): x is string => !!x) : [];
+    body.material_pending = true;
     return {
       body,
       pending: {
         until: end.finishedAt + MATERIAL_LOOKUP_MS, nextAt: end.finishedAt, attempts: 0,
         printFile: s.printFile, plateIndex: s.plateIndex ?? null, fileUnreadable: !canRefetch,
-        serial: cfg.adapterSerial || undefined, jobIds: ids, startedAt: s.startedAt, finishedAt: end.finishedAt,
+        serial: cfg.adapterSerial || undefined, jobIds: ids, cloudJob: !!(s.jobIds?.subtaskId || s.jobIds?.jobId),
+        startedAt: s.startedAt, finishedAt: end.finishedAt,
         fraction, mapping: s.filamentMapping, activeSlot: s.lastActiveSlot, amsSlots: jobSlots, fallback,
         estimatedMin: s.estimatedDurationMin,
       },
@@ -267,9 +291,12 @@ export function materialEnricher(
     if (pm.fileUnreadable && (!cloud || !pm.serial)) return 'exhausted';
     if (cloud && pm.serial) {
       const tasks = await cloud.listTasks(pm.serial);
-      const task = tasks && matchCloudTask(tasks, {
+      // Only a cloud job has its own task in the history. A LAN job (task_id only) goes
+      // straight to the template lookup below; matching it by time would hand it the
+      // grams of whatever cloud print ended nearby.
+      const task = tasks && (pm.cloudJob ?? true) ? matchCloudTask(tasks, {
         serial: pm.serial, ids: pm.jobIds, startedAt: pm.startedAt, finishedAt: pm.finishedAt, title: pm.printFile,
-      });
+      }) : null;
       if (task) {
         const lines = cloudTaskLines(task, pm.amsSlots, pm.fraction);
         if (lines.length) return { lines, source: 'Bambu Cloud' };
@@ -307,6 +334,7 @@ export async function runBridge(
   // Current config (e.g. a Bambu Cloud session delivered after the start), not the one
   // this loop was started with.
   const getCfg = deps.currentConfig ?? (() => loadMultiConfig().printers.find(p => p.id === cfg.id) ?? cfg);
+  const language = deps.language ?? (() => loadMultiConfig().language);
   const enricher = materialEnricher(adapter, getCfg, cloudFor);
   outbox.setEnricher(cfg.id, enricher);
 
@@ -366,7 +394,10 @@ export async function runBridge(
         const { body, pending } = buildTerminalBody(cfg, snapshot, ended, lastEnergyWh, {
           canRefetch: typeof adapter.refetchJobWeights === 'function', hasCloud: cloudFor(getCfg()) != null,
         });
-        outbox.enqueue(cfg.id, cfg.name, body, pending);
+        // Two phases: the job end is sent right away; the usage lookup is its own entry
+        // that goes out as job_material after it (file / cloud, 30 min window).
+        const terminal = outbox.enqueue(cfg.id, cfg.name, body);
+        if (pending) outbox.enqueue(cfg.id, cfg.name, materialBody(cfg, body), pending, { after: terminal.id });
         tracker.endJob();
         if (pending) addEvent(cfg.id, 'info', `Materialverbrauch wird ermittelt (Druckdatei / Bambu Cloud): ${body.print_file ?? '–'}`);
         if (body.event_type === 'job_failed') {
@@ -417,7 +448,8 @@ export async function runBridge(
       await flushBriefly(outbox, deps.flushWaitMs ?? FLUSH_WAIT_MS);
       await pushStatus(cfg, snapshot, send);
       state.lastPushAt = new Date();
-      state.error = null;
+      // Pushing works; what remains is a problem the adapter found (wrong access code).
+      state.error = faultMessage(adapter, language());
       consecutiveErrors = 0;
 
       const progress = snapshot.progressPct != null ? ` ${snapshot.progressPct}%` : '';

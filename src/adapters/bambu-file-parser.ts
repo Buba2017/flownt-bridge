@@ -51,14 +51,16 @@ export function extractPlatePreview(buffer: Buffer, plate?: number): Buffer | nu
   return key ? Buffer.from(files[key]) : null;
 }
 
-/** The printed plate's part of slice_info.config (all of it for single-plate files). */
+/**
+ * The printed plate's part of slice_info.config (all of it for single-plate files). A
+ * project with several sliced plates and no (or no matching) plate index gives nothing:
+ * summing all plates would book several prints' worth of filament for one.
+ */
 function plateXml(xml: string, plate?: number): string {
   const plates = [...xml.matchAll(/<plate>([\s\S]*?)<\/plate>/g)].map(m => m[1]);
-  if (plates.length > 1) {
-    const printed = plates.find(pl => new RegExp(`key="index"\\s+value="${plate ?? 1}"`).test(pl));
-    if (printed) return printed;
-  }
-  return xml;
+  if (plates.length <= 1) return xml;
+  if (plate == null) return '';
+  return plates.find(pl => new RegExp(`key="index"\\s+value="${plate}"`).test(pl)) ?? '';
 }
 
 /** Slicer-predicted print time of the printed plate in seconds (.3mf slice_info), or null. */

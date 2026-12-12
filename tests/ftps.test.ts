@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { afterEach, test } from 'node:test';
 import { strToU8, zipSync } from 'fflate';
-import { BambuAdapter } from '../src/adapters/bambu.js';
+import { BambuAdapter, walkSd } from '../src/adapters/bambu.js';
 import { ftpsDownload, FtpsError, FtpsOptions, parseList, resetFtpsState, withFtps } from '../src/adapters/ftps.js';
 import { waitFor } from './helpers/broker.js';
 import { startFakeFtps } from './helpers/ftps-server.js';
@@ -88,6 +88,40 @@ test('connection refused → back off from this printer', async () => {
   await srv.close();
   await assert.rejects(withFtps('127.0.0.1', 'code', async () => 1, fast(port)));
   await assert.rejects(withFtps('127.0.0.1', 'code', async () => 1, fast(port)), /paused/);
+});
+
+test('many listings in one session: each has its own deadline, the session does not time out', async () => {
+  const files: Record<string, Buffer> = {};
+  for (let i = 0; i < 8; i++) files[`/dir${i}/sub/part.gcode.3mf`] = FILE;
+  const srv = await startFakeFtps(files);
+  srv.listDelayMs = 60; // 8 listings × 60 ms > the 250 ms deadline of a single operation
+  try {
+    const n = await withFtps('127.0.0.1', 'code', async s => {
+      let count = 0;
+      for (let i = 0; i < 8; i++) count += (await s.list(`/dir${i}`)).length;
+      return count;
+    }, fast(srv.port, { baseTimeoutMs: 250, retries: 0 }));
+    assert.equal(n, 8);
+  } finally { await srv.close(); }
+});
+
+test('the SD card search stops at its time budget with a permanent error', async () => {
+  const files: Record<string, Buffer> = {};
+  for (let i = 0; i < 6; i++) files[`/dir${i}/sub/other.gcode.3mf`] = FILE;
+  const srv = await startFakeFtps(files);
+  srv.listDelayMs = 40;
+  try {
+    const listsBefore = () => srv.commands.filter(c => c.startsWith('LIST')).length;
+    await assert.rejects(
+      withFtps('127.0.0.1', 'code', s => walkSd(s, '/', () => false, 0, Date.now() + 100), fast(srv.port, { retries: 2 })),
+      (e: unknown) => e instanceof FtpsError && e.permanent && /budget/.test(e.message),
+    );
+    assert.ok(listsBefore() < 13, `stopped early (${listsBefore()} LISTs)`);
+    assert.equal(srv.commands.filter(c => c.startsWith('USER')).length, 1, 'not retried');
+    // Within the budget the whole card is walked.
+    const found = await withFtps('127.0.0.1', 'code', s => walkSd(s, '/', n => n === 'other.gcode.3mf', 0), fast(srv.port));
+    assert.equal(found, '/dir0/sub/other.gcode.3mf');
+  } finally { await srv.close(); }
 });
 
 test('LIST parsing (vsftpd format)', () => {
