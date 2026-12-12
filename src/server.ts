@@ -1146,10 +1146,13 @@ export function createApp(callbacks: ServerCallbacks, options: AppOptions = {}) 
   // be served through a tunnel under a public name.
   app.use((req, res, next) => {
     if (req.path.startsWith('/camera/') || isAllowedHost(req.headers.host)) return next();
+    const name = hostName(req.headers.host);
     log.warn(`Rejected request for unknown host "${req.headers.host ?? ''}" (${req.method} ${req.path})`);
-    res.status(403).type('text/plain').send(req.headers.host && hostName(req.headers.host) === publicHostName()
+    // The exact line to put in the environment; only a plain host name is echoed back.
+    const suggestion = name && /^[a-z0-9.-]+$/.test(name) ? `FLOWNT_BRIDGE_ALLOWED_HOSTS=${name}` : 'FLOWNT_BRIDGE_ALLOWED_HOSTS=<name>';
+    res.status(403).type('text/plain').send(name && name === publicHostName()
       ? 'Under FLOWNT_PUBLIC_URL the bridge serves /camera/ only. Forward only /camera/ through the tunnel.'
-      : 'Host not allowed. If you reach the bridge under this name on purpose, add it to FLOWNT_BRIDGE_ALLOWED_HOSTS.');
+      : `Host not allowed. If you reach the bridge under this name on purpose, set ${suggestion} (comma-separated for several names) and restart the bridge.`);
   });
 
   app.use(express.urlencoded({ extended: true, limit: '200kb' }));

@@ -190,20 +190,29 @@ test('setup UI sends anti-framing headers', async () => {
   assert.equal(res.headers.get('cache-control'), 'no-store');
 });
 
-function rawGet(path: string, host: string): Promise<number> {
+function rawGetFull(path: string, host: string): Promise<{ status: number; body: string }> {
   const url = new URL(base);
   return new Promise((resolve, reject) => {
-    const req = httpRequest({ hostname: url.hostname, port: url.port, path, headers: { Host: host } }, res => { res.resume(); resolve(res.statusCode ?? 0); });
+    const req = httpRequest({ hostname: url.hostname, port: url.port, path, headers: { Host: host } }, res => {
+      let body = '';
+      res.on('data', (c: Buffer) => { body += c.toString(); });
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, body }));
+    });
     req.on('error', reject);
     req.end();
   });
 }
+const rawGet = (path: string, host: string) => rawGetFull(path, host).then(r => r.status);
 
 test('DNS-rebinding hosts are refused, local names accepted', async () => {
-  assert.equal(await rawGet('/setup', 'attacker.example.com:7432'), 403);
+  const refused = await rawGetFull('/setup', 'attacker.example.com:7432');
+  assert.equal(refused.status, 403);
+  assert.match(refused.body, /FLOWNT_BRIDGE_ALLOWED_HOSTS=attacker\.example\.com/, 'the 403 names the exact setting');
   assert.equal(await rawGet('/setup', 'localhost:7432'), 200);
   assert.equal(await rawGet('/setup', '192.168.1.20:7432'), 200);
   assert.equal(await rawGet('/setup', 'raspberrypi.local:7432'), 200);
+  // AVM routers resolve <host>.fritz.box in the LAN only.
+  assert.equal(await rawGet('/setup', 'raspberrypi.fritz.box:7432'), 200);
 });
 
 test('admin password protects the setup UI with a session cookie', async () => {

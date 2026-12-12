@@ -76,8 +76,9 @@ export function hostName(hostHeader: string | undefined): string | null {
 /**
  * A DNS-rebinding page reaches the bridge under an attacker-controlled public domain.
  * Only names that cannot be such a domain are answered: IP literals, localhost,
- * single-label LAN names, mDNS/private suffixes, this machine's host name and the names
- * listed in FLOWNT_BRIDGE_ALLOWED_HOSTS. Never the host of FLOWNT_PUBLIC_URL: that name is
+ * single-label LAN names, mDNS/private suffixes (including `fritz.box`, the local name
+ * space of AVM routers, which never resolves on the public internet), this machine's host
+ * name and the names listed in FLOWNT_BRIDGE_ALLOWED_HOSTS. Never the host of FLOWNT_PUBLIC_URL: that name is
  * for the camera tunnel only (the caller lets /camera/ through), and through a tunnel on
  * this computer every request looks local, so the setup UI must not answer under it.
  */
@@ -106,7 +107,7 @@ export function hostPolicy(env: NodeJS.ProcessEnv = process.env) {
     if (isIP(name)) return true;
     if (name === 'localhost' || name.endsWith('.localhost')) return true;
     if (!name.includes('.')) return true;
-    if (/\.(local|lan|internal|home\.arpa)$/.test(name)) return true;
+    if (/\.(local|lan|internal|home\.arpa|fritz\.box)$/.test(name)) return true;
     return extra.has(name);
   };
 }

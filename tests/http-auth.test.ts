@@ -27,8 +27,8 @@ test('origin policy: defaults, local dev, env (new + legacy var) and saved extra
 test('host policy blocks public names (DNS rebinding) but accepts local ones', () => {
   const ok = hostPolicy({ FLOWNT_BRIDGE_ALLOWED_HOSTS: 'bridge.example.com', FLOWNT_PUBLIC_URL: 'https://cam.example.org' });
   for (const h of ['localhost:7432', '127.0.0.1:7432', '[::1]:7432', '10.1.0.5', 'raspberrypi:7432', 'pi.local',
-    'printer.lan', 'bridge.example.com:443']) assert.ok(ok(h), h);
-  for (const h of ['evil.example.com:7432', 'localhost.evil.com', '', undefined]) assert.ok(!ok(h), String(h));
+    'printer.lan', 'bridge.example.com:443', 'raspberrypi.fritz.box:7432', 'Pi.FRITZ.box']) assert.ok(ok(h), h);
+  for (const h of ['evil.example.com:7432', 'localhost.evil.com', 'fritz.box.evil.com', 'myfritz.box.example', '', undefined]) assert.ok(!ok(h), String(h));
   // The camera tunnel's public name only serves /camera/ (the server exempts that path).
   assert.ok(!ok('cam.example.org'));
   assert.ok(!ok('CAM.example.org:443'));
