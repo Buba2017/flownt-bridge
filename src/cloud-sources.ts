@@ -1,11 +1,10 @@
 import { loadMultiConfig, saveMultiConfig, type PrinterConfig } from './config.js';
-import { BambuCloudClient, BambuCloudSession, type CloudTaskSource, type CloudToken } from './bambu-cloud.js';
+import { BambuCloudSession, type CloudTaskSource, type CloudToken } from './bambu-cloud.js';
 
 // One cloud client per Bambu account, shared by all printers bound to it, so a token
 // refresh happens once and is written back to every printer that carried the old token.
 
 const sessions = new Map<string, BambuCloudSession>();
-const legacy = new Map<string, BambuCloudClient>();
 
 function persistRefresh(previous: CloudToken, next: CloudToken): void {
   try {
@@ -24,7 +23,7 @@ function persistRefresh(previous: CloudToken, next: CloudToken): void {
   }
 }
 
-/** The printer's cloud task source: Flownt-delivered token, else e-mail/password, else none. */
+/** The printer's cloud task source: the Flownt-delivered cloud session, else none. */
 export function cloudSourceFor(cfg: PrinterConfig): CloudTaskSource | null {
   const t = cfg.bambuCloudToken;
   if (t?.accessToken) {
@@ -42,18 +41,10 @@ export function cloudSourceFor(cfg: PrinterConfig): CloudTaskSource | null {
     }
     return s;
   }
-  if (cfg.bambuCloudEmail && cfg.bambuCloudPassword) {
-    // Keyed by the password too: a corrected password must not keep the old client.
-    const key = `${cfg.bambuCloudEmail.toLowerCase()}\n${cfg.bambuCloudPassword}`;
-    let c = legacy.get(key);
-    if (!c) { c = new BambuCloudClient(cfg.bambuCloudEmail, cfg.bambuCloudPassword); legacy.set(key, c); }
-    return c;
-  }
   return null;
 }
 
 /** Forgets cached clients (tests, config reset). */
 export function resetCloudSources(): void {
   sessions.clear();
-  legacy.clear();
 }

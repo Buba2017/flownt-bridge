@@ -302,15 +302,6 @@ test('cloud titles with a path prefix match the print name', () => {
   assert.equal(t?.id, '9');
 });
 
-test('cloud login from the config: one client per account, a corrected password is used at once', () => {
-  const withLogin = (email: string, password: string) => ({ ...cfg(), bambuCloudEmail: email, bambuCloudPassword: password });
-  const first = cloudSourceFor(withLogin('a@b.c', 'wrong'));
-  assert.ok(first);
-  assert.equal(cloudSourceFor(withLogin('A@b.c', 'wrong')), first);
-  assert.notEqual(cloudSourceFor(withLogin('a@b.c', 'right')), first);
-  assert.equal(cloudSourceFor(cfg()), null);
-});
-
 test('a LAN job never takes a cloud task by time: short print right after a long cloud print', async () => {
   const { materialEnricher } = await import('../src/bridge.js');
   // Cloud job "Other Model", 120 g, ended 11:00. LAN print "Calibration Cube" 11:05–11:09,

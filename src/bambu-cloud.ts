@@ -135,59 +135,6 @@ export class BambuCloudSession implements CloudTaskSource {
   }
 }
 
-/**
- * @deprecated Legacy access with e-mail + password from the local bridge config. The
- * config no longer carries these fields (config.ts strips and purges them), so this
- * class is unreachable; it only remains until the legacy branch in cloud-sources.ts is
- * removed with it. The cloud session comes encrypted from Flownt (BambuCloudSession).
- */
-export class BambuCloudClient implements CloudTaskSource {
-  private token: string | null = null;
-  fetchCover = downloadCover;
-  private tokenExpiry = 0;
-
-  constructor(
-    private readonly email: string,
-    private readonly password: string,
-  ) {}
-
-  private async ensureToken(): Promise<boolean> {
-    if (this.token && Date.now() < this.tokenExpiry) return true;
-    try {
-      const res = await fetch(`${BASE_URL}/user/login`, {
-        method: 'POST',
-        headers: HEADERS,
-        body: JSON.stringify({ account: this.email, password: this.password, apiError: '' }),
-        signal: AbortSignal.timeout(10_000),
-      });
-      const data = await res.json() as LoginResponse;
-      if (!data.accessToken) {
-        console.warn('[bambu-cloud] Login fehlgeschlagen:', data.message ?? data.loginType ?? 'Unbekannt');
-        return false;
-      }
-      this.token = data.accessToken;
-      this.tokenExpiry = Date.now() + 23 * 60 * 60 * 1000;
-      console.log('[bambu-cloud] Login erfolgreich ✓');
-      return true;
-    } catch (err) {
-      console.warn('[bambu-cloud] Login-Fehler:', err);
-      return false;
-    }
-  }
-
-  async listTasks(serial: string): Promise<CloudTask[] | null> {
-    if (!await this.ensureToken()) return null;
-    try {
-      const r = await fetchTasks(this.token!, serial);
-      if (r.status === 401) this.token = null;
-      return r.status >= 200 && r.status < 300 ? r.tasks : null;
-    } catch (err) {
-      console.warn('[bambu-cloud] Tasks-Abruf Fehler:', err);
-      return null;
-    }
-  }
-}
-
 // ── Access-code lookup (one-off login, nothing is persisted) ───────────────────
 // Used by the web UI to fill in the LAN access codes of printers bound to a Bambu
 // account. Neither the password nor the resulting token is stored.

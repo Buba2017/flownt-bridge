@@ -22,16 +22,6 @@ export interface PrinterConfig {
   adapterSerial: string;
   pollingIntervalMs: number;
   cameraTransport?: 'auto' | 'jpeg' | 'rtsp';
-  /**
-   * @deprecated Legacy Bambu Cloud login (e-mail + plaintext password in config.json).
-   * No longer written: the form has no such fields, loading strips both and purges them
-   * from the file. The cloud session comes encrypted from Flownt (`bambuCloudToken`).
-   * The fields stay in the type only until the legacy branch in cloud-sources.ts and
-   * `BambuCloudClient` are removed together.
-   */
-  bambuCloudEmail?: string;
-  /** @deprecated See `bambuCloudEmail`. Never populated. */
-  bambuCloudPassword?: string;
   /** Bambu Cloud session of the account the printer is bound to, delivered encrypted by
    *  Flownt (secret `bambu_cloud_token`). Used to read the cloud task history for jobs
    *  whose print file is not readable. Kept up to date when the token is renewed. */
@@ -115,8 +105,9 @@ export function normalizeConfig(raw: Record<string, unknown>): MultiConfig {
     if (plug) out.smartPlugUrl = plug; else delete out.smartPlugUrl;
     // The legacy cloud login is gone: the session comes from Flownt. A stored password
     // is never carried into the running config (and purged from the file, see load).
-    delete out.bambuCloudEmail;
-    delete out.bambuCloudPassword;
+    const legacy = out as unknown as Record<string, unknown>;
+    delete legacy.bambuCloudEmail;
+    delete legacy.bambuCloudPassword;
     return out;
   });
   const cfg: MultiConfig = { ...(raw as unknown as MultiConfig), version: 2, language: raw.language === 'en' ? 'en' : 'de', printers };
