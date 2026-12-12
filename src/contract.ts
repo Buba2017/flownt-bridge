@@ -23,11 +23,19 @@
  * 1 = everything before the field existed, 2 = job timing/outcome/partial usage/tray_uuid,
  * 3 = more usage sources (Bambu Cloud per slot, AMS remaining-% estimate), slicer filament
  * identity per line, `material_unknown`, cloud token secrets.
+ * 4 = two-phase logging (`material_pending` on a job end, usage follows as `job_material`),
+ * `finished_unseen` for job ends the bridge did not observe, `SlotRef.extruder` for the
+ * second external spool of dual-nozzle printers.
  */
-export const CONTRACT_VERSION = 3;
+export const CONTRACT_VERSION = 4;
 
-/** Kanonische Event-Typen, die die Bridge an Flownt sendet. */
-export type EventType = 'heartbeat' | 'status_update' | 'job_complete' | 'job_failed' | 'job_file';
+/**
+ * Kanonische Event-Typen, die die Bridge an Flownt sendet.
+ * `job_material` (contract ≥ 4): usage lines for a job already logged with
+ * `material_pending` — the backend books them against that print log (same
+ * `source_job_id`); a repeat is ignored once the log has material.
+ */
+export type EventType = 'heartbeat' | 'status_update' | 'job_complete' | 'job_failed' | 'job_file' | 'job_material';
 
 /**
  * Drucker-Status auf Adapter-/Snapshot-Ebene. Hinweis zur Wire-Ebene: die Bridge mappt
@@ -105,12 +113,21 @@ export interface AmsHumidityUnit {
  * Quell-abstrahierte Slot-/Lagerplatz-Referenz (Stufe B).
  * Entkoppelt die Identität von der Vendor-Quelle: heute AMS-Readout, künftig NFC-Tag.
  *  - `ams`          → `value` = globaler AMS-Index (unit*4+slot); 254 = externe Spule (kein AMS-Link)
- *  - `slicer_order` → `value` = 0-basierte Slicer-Filament-Reihenfolge (kein physischer Slot bekannt, z. B. Moonraker)
+ *  - `slicer_order` → `value` = 0-basierte Slicer-Filament-Reihenfolge (kein physischer Slot bekannt, z. B. Moonraker).
+ *                     Das Backend rät daraus KEINEN AMS-Slot mehr (ab v4): ohne AMS → Externe Spule,
+ *                     mit AMS → keine Spule, nur Material/Farbe am Drucklog.
  *  - `nfc`          → `value` = (künftig) NFC-Tag-abgeleitete Slot-/Spulen-Identität
  */
 export interface SlotRef {
   source: 'ams' | 'slicer_order' | 'nfc';
   value: number;
+  /**
+   * Dual-nozzle printers (X2D, H2D) have one external spool per extruder (contract ≥ 4):
+   * `value` 254 with `extruder` 0 = first/left, 1 = second/right. Absent = single-nozzle or
+   * unknown → the printer's (first) external spool. The bridge sets it only once the
+   * printer's encoding of both spools is verified against real frames.
+   */
+  extruder?: number;
 }
 
 /**
@@ -245,6 +262,19 @@ export interface IngestBody {
    * missing" instead of silently booking 0 g.
    */
   material_unknown?: boolean;
+  /**
+   * job_complete / job_failed (contract ≥ 4): the usage is not known yet (print file not
+   * readable, cloud lookup pending). The log is created at once with status "material
+   * missing"; the bridge sends the lines later as a `job_material` event with the same
+   * `source_job_id` (or `material_unknown` once nothing is left to try).
+   */
+  material_pending?: boolean;
+  /**
+   * job_complete / job_failed (contract ≥ 4): the bridge did not observe the job end (it was
+   * down or disconnected); `finished_at` and `duration_min` are estimates capped at the
+   * slicer's planned time. The backend notes this on the print log.
+   */
+  finished_unseen?: boolean;
   /** event_type 'job_file' only (contract ≥ 3). */
   job_file?: JobFileRef;
 }
