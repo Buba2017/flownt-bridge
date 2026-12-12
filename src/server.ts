@@ -91,8 +91,7 @@ interface Tr {
   printerNamePlaceholder: string; printerType: string; authToken: string;
   authTokenHint: string; prefilledFromFlownt: string; ipAddress: string; serial: string;
   serialPlaceholder: string; accessCode: string; accessCodePlaceholder: string; accessCodeHint: string;
-  printerUrl: string; apiKey: string; bambuCloud: string;
-  cloudEmail: string; cloudEmailHint: string; cloudPassword: string;
+  printerUrl: string; apiKey: string; bambuCloud: string; cloudSessionHint: string;
   save: string; cancel: string; delete: string; edit: string;
   backToStatus: string; noPrinters: string; language: string;
   printing: string; idle: string; error: string; offline: string;
@@ -132,10 +131,8 @@ const T: Record<BridgeLang, Tr> = {
     accessCodeHint: 'Alle drei Werte auf dem Druckerdisplay unter Einstellungen → Netzwerk.',
     printerUrl: 'Drucker-URL',
     apiKey: 'API-Key (optional)',
-    bambuCloud: 'Bambu Cloud (optional)',
-    cloudEmail: 'Bambu Cloud E-Mail',
-    cloudEmailHint: 'Optional — liest Filamentgewicht automatisch nach Druckende aus der Bambu Cloud.',
-    cloudPassword: 'Bambu Cloud Passwort',
+    bambuCloud: 'Bambu Cloud',
+    cloudSessionHint: 'Der Cloud-Auftragsverlauf (Materialverbrauch bei nicht lesbarer Druckdatei) kommt über die Kopplung aus Flownt: dort unter „Drucker & Geräte“ → „Mit Bambu Lab anmelden“. Hier werden keine Bambu-Zugangsdaten mehr eingetragen oder gespeichert.',
     save: 'Speichern & Verbinden',
     cancel: 'Abbrechen',
     delete: 'Löschen',
@@ -209,10 +206,8 @@ const T: Record<BridgeLang, Tr> = {
     accessCodeHint: 'Find all three values on the printer display under Settings → Network.',
     printerUrl: 'Printer URL',
     apiKey: 'API Key (optional)',
-    bambuCloud: 'Bambu Cloud (optional)',
-    cloudEmail: 'Bambu Cloud Email',
-    cloudEmailHint: 'Optional — reads filament weight automatically from Bambu Cloud after each print.',
-    cloudPassword: 'Bambu Cloud Password',
+    bambuCloud: 'Bambu Cloud',
+    cloudSessionHint: 'The cloud task history (material usage when the print file is unreadable) comes from Flownt through the pairing: "Printers & Devices" → "Sign in with Bambu Lab" there. No Bambu credentials are entered or stored here any more.',
     save: 'Save & Connect',
     cancel: 'Cancel',
     delete: 'Delete',
@@ -889,11 +884,7 @@ function printerFormPage(printer?: PrinterConfig, error?: string, prefill?: Form
       <p class="hint">${t === T.de ? 'Die Kamera startet nur beim Ansehen in Flownt. Für RTSP wird FFmpeg auf diesem Computer benötigt. Am Drucker ggf. LAN-Liveview aktivieren; Bambu Cloud kann verbunden bleiben.' : 'The camera starts only while viewing in Flownt. RTSP requires FFmpeg on this computer. Enable LAN Liveview on the printer if needed; Bambu Cloud can stay connected.'}</p>
       <hr class="sep"/>
       <div class="section-label" style="margin-bottom:0.625rem;">${t.bambuCloud}</div>
-      <label>${t.cloudEmail}</label>
-      <input name="bambuCloudEmail" type="email" placeholder="email@example.com" value="${escAttr(printer?.bambuCloudEmail ?? '')}"/>
-      <label>${t.cloudPassword}</label>
-      <input name="bambuCloudPassword" type="password" autocomplete="off" placeholder="${ph(printer?.bambuCloudPassword, '')}" value=""/>
-      <p class="hint">${t.cloudEmailHint}</p>
+      <p class="hint" style="margin-top:0;">${t.cloudSessionHint}</p>
     </div>
 
     <div id="adapter-moonraker">
@@ -938,7 +929,7 @@ export function parseForm(
   existing?: PrinterConfig,
 ): { cfg: PrinterConfig | null; error?: string } {
   const t = tr();
-  const { name, adapterType, bambuUrl, bambuSerial, moonrakerUrl, prusaUrl, bambuCloudEmail, shellyUrl, cameraTransport } = body;
+  const { name, adapterType, bambuUrl, bambuSerial, moonrakerUrl, prusaUrl, shellyUrl, cameraTransport } = body;
   // Secret fields are rendered empty; an empty submission keeps the stored value
   // (only for the same adapter type, so a key never moves to another printer type).
   const keep = (submitted: string | undefined, type: PrinterConfig['adapterType']) =>
@@ -947,8 +938,6 @@ export function parseForm(
   const bambuCode = keep(body.bambuCode, 'bambu');
   const moonrakerKey = keep(body.moonrakerKey, 'moonraker');
   const prusaKey = keep(body.prusaKey, 'prusa');
-  const sameCloudAccount = !!existing?.bambuCloudEmail && existing.bambuCloudEmail === bambuCloudEmail?.trim();
-  const bambuCloudPassword = body.bambuCloudPassword?.trim() || (sameCloudAccount ? existing?.bambuCloudPassword ?? '' : '');
   if (!name?.trim())   return { cfg: null, error: t.nameRequired };
   if (!token?.trim())  return { cfg: null, error: t.tokenRequired };
   // Der Flownt-Auth-Token ist eine UUID (DB-Spalte uuid). Das Passwortfeld ist blind —
@@ -976,8 +965,6 @@ export function parseForm(
       adapterSerial:     isBambu ? bambuSerial.trim() : '',
       pollingIntervalMs: existing?.pollingIntervalMs ?? 30_000,
       ...(isBambu ? { cameraTransport: cameraTransport === 'jpeg' || cameraTransport === 'rtsp' ? cameraTransport : 'auto' as const } : {}),
-      ...(isBambu && bambuCloudEmail?.trim()    ? { bambuCloudEmail:    bambuCloudEmail.trim()    } : {}),
-      ...(isBambu && bambuCloudPassword?.trim() ? { bambuCloudPassword: bambuCloudPassword.trim() } : {}),
       ...(shellyUrl?.trim() ? { smartPlugType: 'shelly' as const, smartPlugUrl: shellyUrl.trim() } : {}),
       // Editing a printer assigned in Flownt keeps that link, and the Bambu Cloud session
       // Flownt delivered (not part of the form).

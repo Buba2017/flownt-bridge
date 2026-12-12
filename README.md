@@ -164,8 +164,9 @@ die etwas liefert:
    lesbar ist, etwa bei H2C/X2D-Aufträgen im internen Speicher. Dafür in Flownt unter
    **Drucker & Geräte → Mit Bambu Lab anmelden** die Option „Cloud-Verlauf für die
    Materialbuchung nutzen“ wählen. Flownt verschlüsselt die Cloud-Sitzung mit dem Schlüssel
-   dieser Bridge; die Bridge erneuert sie selbst. Alternativ gehen Zugangsdaten zur Bambu Cloud
-   in der lokalen Konfiguration, aber nur für Konten ohne Anmeldecode per E-Mail.
+   dieser Bridge; die Bridge erneuert sie selbst (siehe
+   [Bambu-Cloud-Sitzung auf dem Gerät](#bambu-cloud-sitzung-auf-dem-gerät)). Bambu-Zugangsdaten
+   werden in der Bridge nicht mehr eingetragen oder gespeichert.
 3. **Früherer gleicher Auftrag:** das Slicer-Gewicht eines früheren Laufs derselben Platte auf
    demselben Drucker (gleicher Name, Planzeit ±10 %), aus dem Cloud-Verlauf oder aus Flownt.
 4. **Schätzung aus der RFID-Restmenge** (nur Bambu-Spulen). Sie ist grob und dient nur, wenn
@@ -254,7 +255,7 @@ unter dem die Bridge läuft:
 
 | Datei | Inhalt |
 |---|---|
-| `config.json` | Drucker, Tokens, Access Codes, Kopplung, Einstellungen (Dateirechte 0600) |
+| `config.json` | Drucker, Tokens, Access Codes, Kopplung, Einstellungen, ggf. die Bambu-Cloud-Sitzung (Dateirechte 0600) |
 | `outbox.json` | Druckende-Meldungen, die noch an Flownt zugestellt werden müssen |
 | `outbox-rejected.json` | Druckende-Meldungen, die Flownt dauerhaft abgelehnt hat (Anzahl unter `/healthz`) |
 | `jobs/` | Zustand laufender Druckaufträge, damit ein Neustart mitten im Druck nichts verliert |
@@ -270,6 +271,44 @@ Logs:
 | Windows | `%LOCALAPPDATA%\flownt-bridge\bridge.log` |
 
 Dienst steuern (Linux, System-Dienst): `sudo systemctl stop|restart flownt-bridge`.
+
+### Bambu-Cloud-Sitzung auf dem Gerät
+
+Wer in Flownt unter **Drucker & Geräte → Mit Bambu Lab anmelden** die Option „Cloud-Verlauf für
+die Materialbuchung nutzen“ wählt, übergibt der Bridge eine **Sitzung des Bambu-Lab-Kontos**
+(Access Token und Refresh Token). Flownt verschlüsselt sie für den Schlüssel dieser Bridge
+(`bridge-key.pem`), hält selbst keinen Klartext und löscht den verschlüsselten Eintrag, sobald
+die Bridge den Empfang bestätigt hat.
+
+**Was auf dem Gerät liegt.** Die Bridge entschlüsselt die Sitzung und speichert sie je Drucker
+in `config.json` (`bambuCloudToken`, Dateirechte 0600, nur der Benutzer, unter dem die Bridge
+läuft). Sie liegt dort im Klartext, wie die Access Codes der Drucker und der Kopplungs-Token:
+die Bridge muss sie bei jedem Abruf verwenden und erneuert sie selbst, bevor sie abläuft. Ein
+Refresh Token ist ein dauerhafter Zugang zum Bambu-Konto, nicht nur zu einem Drucker. In
+`/healthz`, im Diagnosepaket und in der Oberfläche erscheint die Sitzung nie.
+
+**Warum so.** Der Cloud-Auftragsverlauf ist die einzige Quelle für den Materialverbrauch von
+Aufträgen, deren Druckdatei nicht lesbar ist (z. B. interner Speicher bei H2C/X2D). Ein
+Konto-Passwort in der Bridge-Konfiguration, wie es ältere Versionen erlaubten, ist dafür nicht
+mehr nötig und wird nicht mehr angenommen: Beim ersten Start entfernt die Bridge gespeicherte
+`bambuCloudEmail`/`bambuCloudPassword`-Felder aus `config.json`. Die einmalige Anmeldung in der
+Bridge-Oberfläche zum Abholen der Access Codes bleibt; dabei durchläuft das Passwort die Bridge
+nur für den Moment der Anmeldung und wird nie gespeichert.
+
+**So sicherst du das Gerät ab.**
+
+- Zugriff auf den Rechner der Bridge nur mit SSH-Schlüsseln (Passwort-Login in `sshd_config`
+  abschalten); auf einem Pi das Standardkonto umbenennen bzw. mit Schlüssel versehen.
+- Das Gerät physisch sichern (SD-Karte bzw. Festplatte sind ohne Verschlüsselung lesbar);
+  für einen Server ist eine verschlüsselte Platte sinnvoll.
+- Die Bridge unter einem eigenen Benutzer laufen lassen (macht der Linux-Installer mit `sudo`);
+  `config.json` und `bridge-key.pem` gehören diesem Benutzer mit Rechten 0600.
+- Backups des Ordners `.flownt-bridge` wie Zugangsdaten behandeln.
+- Verdacht auf Missbrauch: das **Bambu-Konto-Passwort ändern** — damit werden alle Sitzungen,
+  auch die der Bridge, ungültig. Danach in Flownt erneut anmelden, wenn der Cloud-Verlauf weiter
+  genutzt werden soll. Die Sitzung lässt sich auch ohne Passwortwechsel loswerden: in Flownt die
+  Bambu-Anmeldung entfernen oder die Bridge entkoppeln und `bambuCloudToken` aus `config.json`
+  löschen.
 
 ### Deinstallation
 

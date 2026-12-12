@@ -84,3 +84,19 @@ test('save replaces the file atomically, owner-only, without leftovers', () => {
   assert.equal(loadMultiConfig().language, 'en');
   if (process.platform !== 'win32') assert.equal(statSync(file).mode & 0o777, 0o600);
 });
+
+test('a stored Bambu Cloud e-mail/password is dropped on load and purged from the file', () => {
+  writeFileSync(file, JSON.stringify({
+    version: 2, language: 'en',
+    printers: [{ id: 'p1', name: 'X1C', flowntAuthToken: 'tok', adapterType: 'bambu', adapterUrl: '10.0.0.5', adapterApiKey: 'code1234',
+      adapterSerial: '00M1', bambuCloudEmail: 'a@b.c', bambuCloudPassword: 'legacy-cloud-pw',
+      bambuCloudToken: { accessToken: 'session', refreshToken: 'refresh' } }],
+  }));
+  const [p1] = loadMultiConfig().printers;
+  assert.ok(!('bambuCloudEmail' in p1) && !('bambuCloudPassword' in p1));
+  assert.deepEqual(p1.bambuCloudToken, { accessToken: 'session', refreshToken: 'refresh' }, 'the Flownt-delivered session stays');
+  assert.equal(p1.adapterApiKey, 'code1234');
+  const onDisk = readFileSync(file, 'utf-8');
+  assert.ok(!onDisk.includes('legacy-cloud-pw') && !onDisk.includes('a@b.c'), 'purged from config.json right away');
+  assert.ok(onDisk.includes('code1234'));
+});

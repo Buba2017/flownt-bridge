@@ -91,7 +91,6 @@ export async function healthReport(states: Map<string, PrinterBridgeState>) {
 
 const REDACTED = '[redacted]';
 const redact = (v: string | undefined) => (v ? REDACTED : v);
-const maskEmail = (e: string | undefined) => e?.replace(/^(.).*(@.*)$/, '$1***$2');
 
 // Credentials inside a URL (`http://user:pw@host`), as some Moonraker/Shelly setups use.
 const URL_USERINFO = /^([a-z][a-z0-9+.-]*:\/\/)([^@/\s]+)@/i;
@@ -122,8 +121,6 @@ export function redactConfig(cfg: MultiConfig): unknown {
       adapterApiKey: redact(p.adapterApiKey),
       adapterUrl: redactUrl(p.adapterUrl),
       smartPlugUrl: redactUrl(p.smartPlugUrl),
-      bambuCloudPassword: redact(p.bambuCloudPassword),
-      bambuCloudEmail: maskEmail(p.bambuCloudEmail),
       // The Bambu Cloud session is account access: only whether it is there and when it expires.
       bambuCloudToken: p.bambuCloudToken ? { accessToken: REDACTED, expiresAt: p.bambuCloudToken.expiresAt } : undefined,
     })),
@@ -135,7 +132,7 @@ export function redactConfig(cfg: MultiConfig): unknown {
 /** Every secret value currently known to the bridge (for scrubbing free text). */
 export function knownSecrets(cfg: MultiConfig, env: NodeJS.ProcessEnv = process.env): string[] {
   const values = [
-    ...cfg.printers.flatMap(p => [p.flowntAuthToken, p.adapterApiKey, p.bambuCloudPassword,
+    ...cfg.printers.flatMap(p => [p.flowntAuthToken, p.adapterApiKey,
       p.bambuCloudToken?.accessToken, p.bambuCloudToken?.refreshToken,
       ...urlPasswords(p.adapterUrl), ...urlPasswords(p.smartPlugUrl)]),
     cfg.link?.bridgeToken,

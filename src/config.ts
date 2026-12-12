@@ -22,7 +22,15 @@ export interface PrinterConfig {
   adapterSerial: string;
   pollingIntervalMs: number;
   cameraTransport?: 'auto' | 'jpeg' | 'rtsp';
+  /**
+   * @deprecated Legacy Bambu Cloud login (e-mail + plaintext password in config.json).
+   * No longer written: the form has no such fields, loading strips both and purges them
+   * from the file. The cloud session comes encrypted from Flownt (`bambuCloudToken`).
+   * The fields stay in the type only until the legacy branch in cloud-sources.ts and
+   * `BambuCloudClient` are removed together.
+   */
   bambuCloudEmail?: string;
+  /** @deprecated See `bambuCloudEmail`. Never populated. */
   bambuCloudPassword?: string;
   /** Bambu Cloud session of the account the printer is bound to, delivered encrypted by
    *  Flownt (secret `bambu_cloud_token`). Used to read the cloud task history for jobs
@@ -67,8 +75,6 @@ function migrate(raw: Record<string, unknown>): MultiConfig {
     adapterApiKey: (raw.adapterApiKey ?? '') as string,
     adapterSerial: (raw.adapterSerial ?? '') as string,
     pollingIntervalMs: (raw.pollingIntervalMs ?? 30_000) as number,
-    ...(raw.bambuCloudEmail    ? { bambuCloudEmail:    raw.bambuCloudEmail    as string } : {}),
-    ...(raw.bambuCloudPassword ? { bambuCloudPassword: raw.bambuCloudPassword as string } : {}),
   };
   return {
     version: 2,
@@ -105,10 +111,12 @@ export function normalizeConfig(raw: Record<string, unknown>): MultiConfig {
       adapterSerial: str(p.adapterSerial),
       pollingIntervalMs: Number.isFinite(polling) && polling > 0 ? Math.max(polling, MIN_POLLING_MS) : DEFAULT_POLLING_MS,
     };
-    for (const k of ['bambuCloudEmail', 'bambuCloudPassword', 'smartPlugUrl'] as const) {
-      const v = optStr(p[k]);
-      if (v) out[k] = v; else delete out[k];
-    }
+    const plug = optStr(p.smartPlugUrl);
+    if (plug) out.smartPlugUrl = plug; else delete out.smartPlugUrl;
+    // The legacy cloud login is gone: the session comes from Flownt. A stored password
+    // is never carried into the running config (and purged from the file, see load).
+    delete out.bambuCloudEmail;
+    delete out.bambuCloudPassword;
     return out;
   });
   const cfg: MultiConfig = { ...(raw as unknown as MultiConfig), version: 2, language: raw.language === 'en' ? 'en' : 'de', printers };
@@ -117,6 +125,10 @@ export function normalizeConfig(raw: Record<string, unknown>): MultiConfig {
   if (Array.isArray(raw.removedSecrets)) cfg.removedSecrets = raw.removedSecrets.filter(isObj) as unknown as MultiConfig['removedSecrets'];
   else delete cfg.removedSecrets;
   return cfg;
+}
+
+function hasLegacyCloudLogin(raw: Record<string, unknown>): boolean {
+  return Array.isArray(raw.printers) && raw.printers.some(p => isObj(p) && ('bambuCloudEmail' in p || 'bambuCloudPassword' in p));
 }
 
 export function loadMultiConfig(): MultiConfig {
@@ -140,7 +152,15 @@ export function loadMultiConfig(): MultiConfig {
     console.error(`[flownt-bridge] config.json unreadable (${(e as Error).message}) — moved to ${backup}`);
     return { version: 2, language: 'de', printers: [] };
   }
-  if (raw.version === 2) return normalizeConfig(raw);
+  if (raw.version === 2) {
+    const cfg = normalizeConfig(raw);
+    if (hasLegacyCloudLogin(raw)) {
+      // Rewrite once so the plaintext password does not stay on disk until some later save.
+      saveMultiConfig(cfg);
+      console.warn('[flownt-bridge] Bambu-Cloud-E-Mail/Passwort aus config.json entfernt: wird nicht mehr verwendet, die Cloud-Sitzung kommt verschlüsselt aus Flownt.');
+    }
+    return cfg;
+  }
   // Legacy single-printer format → auto-migrate and persist
   const cfg = normalizeConfig(migrate(raw) as unknown as Record<string, unknown>);
   saveMultiConfig(cfg);

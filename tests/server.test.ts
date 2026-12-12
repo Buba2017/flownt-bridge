@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -173,19 +173,23 @@ test('setup pages never contain stored secrets, and empty secret fields keep the
     const page = await (await fetch(`${base}/setup/${id}`)).text();
     for (const secret of [T1, T2, ACCESS_CODE, CLOUD_PW, MOON_KEY, CLOUD_ACCESS, CLOUD_REFRESH]) assert.ok(!page.includes(secret), `${id} page leaks ${secret}`);
     assert.ok(page.includes('••••'));
+    assert.ok(!page.includes('name="bambuCloudPassword"') && !page.includes('name="bambuCloudEmail"'), 'no legacy cloud login fields');
   }
   const page = await (await fetch(`${base}/setup/p1`)).text();
   assert.equal(page.match(/X-Frame-Options/), null); // header, not markup
   const res = await fetch(`${base}/setup/p1`, form({
     _csrf: csrfFrom(page), name: 'X1C renamed', token: '', adapterType: 'bambu', bambuUrl: '10.0.0.5',
-    bambuSerial: '00M000', bambuCode: '', bambuCloudEmail: 'a@b.c', bambuCloudPassword: '',
+    bambuSerial: '00M000', bambuCode: '', bambuCloudEmail: 'a@b.c', bambuCloudPassword: 'posted-anyway',
   }));
   assert.equal(res.status, 302);
   const p1 = loadMultiConfig().printers.find(p => p.id === 'p1')!;
   assert.equal(p1.name, 'X1C renamed');
   assert.equal(p1.flowntAuthToken, T1);
   assert.equal(p1.adapterApiKey, ACCESS_CODE);
-  assert.equal(p1.bambuCloudPassword, CLOUD_PW);
+  // The legacy login from the fixture is gone, and posted fields are ignored.
+  assert.equal(p1.bambuCloudPassword, undefined);
+  assert.equal(p1.bambuCloudEmail, undefined);
+  assert.ok(!readFileSync(join(home, '.flownt-bridge', 'config.json'), 'utf-8').includes(CLOUD_PW));
   assert.equal(p1.flowntPrinterId, 'f1');
   assert.equal(p1.managed, true);
   assert.deepEqual(p1.bambuCloudToken, { accessToken: CLOUD_ACCESS, refreshToken: CLOUD_REFRESH });
