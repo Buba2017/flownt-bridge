@@ -205,6 +205,9 @@ export function buildTerminalBody(
   body.started_at = new Date(s.startedAt).toISOString();
   body.finished_at = new Date(end.finishedAt).toISOString();
   if (s.estimatedDurationMin != null) body.estimated_duration_min = s.estimatedDurationMin;
+  // The bridge did not watch the end: finished_at / duration_min are estimates capped at
+  // the planned time (see unseenEnd); Flownt notes that on the print log.
+  if (!end.seen) body.finished_unseen = true;
   body.outcome = end.outcome;
   if (s.lastProgressPct != null) body.last_progress_pct = s.lastProgressPct;
   if (eventType === 'job_failed') body.failure_reason = failureReason(s);

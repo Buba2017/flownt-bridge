@@ -141,6 +141,33 @@ test('a job that ended while the bridge was down is still reported', async () =>
   assert.equal(be.delivered('job_complete')[0].source_job_id?.startsWith('task:1@'), true);
 });
 
+test('unseen job end: duration capped at the planned time, finished_at = start + duration, flagged', async () => {
+  const dir = tempDir(), be = new FakeBackend(), clock = new Clock();
+  const t0 = clock.t;
+  await runSteps([() => printing({ progressPct: 99, estimatedDurationMin: 60 })], { dir, backend: be, clock });
+  clock.t += 8 * 3600_000; // bridge away for 8 h; the printer already runs the next job
+  await runSteps([() => printing({ jobKey: 'task:2', progressPct: 3 }), () => printing({ jobKey: 'task:2', progressPct: 4 })],
+    { dir, backend: be, clock });
+  const [done] = be.delivered('job_complete');
+  assert.ok(done, 'the job is still reported');
+  assert.equal(done.finished_unseen, true);
+  assert.ok(done.duration_min! <= 60, `duration ${done.duration_min}`);
+  assert.equal(done.finished_at, new Date(t0 + 60 * 60_000).toISOString());
+  assert.equal(done.started_at, new Date(t0).toISOString());
+  // Without a planned time the real elapsed time stays (nothing better is known).
+  const dir2 = tempDir(), be2 = new FakeBackend(), clock2 = new Clock();
+  await runSteps([() => printing({ progressPct: 99 })], { dir: dir2, backend: be2, clock: clock2 });
+  clock2.t += 2 * 3600_000;
+  await runSteps([() => printing({ jobKey: 'task:2', progressPct: 3 }), () => printing({ jobKey: 'task:2', progressPct: 4 })], { dir: dir2, backend: be2, clock: clock2 });
+  const [plain] = be2.delivered('job_complete');
+  assert.equal(plain.finished_unseen, true);
+  assert.ok(plain.duration_min! >= 120 && plain.duration_min! <= 122, `duration ${plain.duration_min}`);
+  // A seen end carries no flag.
+  const dir3 = tempDir(), be3 = new FakeBackend();
+  await runSteps([() => printing(), () => finished(), () => finished()], { dir: dir3, backend: be3, clock: new Clock() });
+  assert.equal(be3.delivered('job_complete')[0].finished_unseen, undefined);
+});
+
 test('outbox shared by the bridge is the one passed in', async () => {
   const dir = tempDir(), be = new FakeBackend(), clock = new Clock();
   be.respond = b => (b.event_type === 'job_complete' ? 500 : 200);
