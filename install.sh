@@ -47,11 +47,13 @@ detect_platform() {
 }
 
 # Pin one release for binary and checksums, so a release published in between cannot
-# mix them up: FLOWNT_VERSION, else the tag "latest" currently redirects to.
+# mix them up: FLOWNT_VERSION, else the tag "latest" currently redirects to. The lookup
+# may fail (no network, GitHub down): under set -e -o pipefail the `|| true` keeps the
+# script alive so the releases/latest/download fallback below is actually reachable.
 resolve_release() {
   TAG="${FLOWNT_VERSION:-}"
   if [ -z "$TAG" ]; then
-    TAG="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest" 2>/dev/null | sed -n 's#.*/releases/tag/##p')"
+    TAG="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest" 2>/dev/null | sed -n 's#.*/releases/tag/##p' || true)"
   fi
   if [ -n "$TAG" ]; then
     BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
