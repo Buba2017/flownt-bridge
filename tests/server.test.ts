@@ -364,3 +364,36 @@ test('placeholder origins can be saved in the setup UI and then pass CORS', asyn
   assert.equal((await fetch(`${base}/settings/origins`, form({ _csrf: token, origins: '' }))).status, 302);
   assert.equal(loadMultiConfig().allowedOrigins, undefined);
 });
+
+test('rejected job reports are shown on the status page and can be resent with CSRF', async () => {
+  const { Outbox } = await import('../src/outbox.js');
+  const { Clock, FakeBackend, tempDir } = await import('./helpers/bridge.js');
+  const clock = new Clock(), be = new FakeBackend();
+  const outbox = new Outbox(join(tempDir(), 'outbox.json'), be.send, clock.now);
+  be.respond = () => 401;
+  outbox.enqueue('p1', 'X1C', { auth_token: T1, event_type: 'job_complete', source_job_id: 'job-1', contract_version: 2 });
+  await outbox.flush();
+  assert.equal(outbox.stats().rejected, 1);
+  const { server: s2, base: b2 } = await listen(createApp(callbacks, { outbox }).app);
+  try {
+    const page = await (await fetch(`${b2}/`)).text();
+    assert.match(page, /1 rejected by Flownt/);
+    assert.match(page, /action="\/outbox\/redrive"/);
+    assert.equal((await fetch(`${b2}/outbox/redrive`, form({}))).status, 403, 'CSRF required');
+    assert.equal(outbox.stats().rejected, 1);
+    be.respond = () => 200;
+    const res = await fetch(`${b2}/outbox/redrive`, form({ _csrf: csrfFrom(page) }));
+    assert.equal(res.status, 302);
+    assert.equal(res.headers.get('location'), '/?redriven=1');
+    assert.equal(outbox.stats().rejected, 0);
+    assert.match(await (await fetch(`${b2}/?redriven=1`)).text(), /1 report is being resent/);
+    for (let i = 0; i < 100 && be.delivered().length === 0; i++) await new Promise(r => setTimeout(r, 10));
+    assert.equal(be.delivered().length, 1, 'the resend was flushed right away');
+    assert.equal(outbox.stats().pending, 0);
+    // Nothing left: no outbox card, no banner, redirect without a count.
+    assert.equal((await fetch(`${b2}/outbox/redrive`, form({ _csrf: csrfFrom(page) }))).headers.get('location'), '/');
+    assert.doesNotMatch(await (await fetch(`${b2}/`)).text(), /Reports to Flownt/);
+  } finally {
+    await close(s2);
+  }
+});

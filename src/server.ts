@@ -24,6 +24,7 @@ import {
 } from './http-auth.js';
 import { createLogger } from './logger.js';
 import { buildDiagnosticsZip, healthReport, knownSecrets, redactText, setBindFallback } from './diagnostics.js';
+import { getOutbox, type Outbox } from './outbox.js';
 
 const log = createLogger('server');
 const PORT = Number(process.env.FLOWNT_BRIDGE_PORT) || 7432;
@@ -107,6 +108,8 @@ interface Tr {
   extSpool: string; extSpoolActive: string;
   originsTitle: string; originsHint: string; originsPattern: string; originsPlaceholder: string;
   originsInvalid: string; saveBtn: string; diagnosticsDownload: string;
+  outboxTitle: string; outboxPending: string; outboxAwaiting: string; outboxRejected: string;
+  outboxRejectedHint: string; outboxRedrive: string; outboxRedriven: (n: number) => string;
 }
 
 const T: Record<BridgeLang, Tr> = {
@@ -184,6 +187,13 @@ const T: Record<BridgeLang, Tr> = {
     originsInvalid: 'Ungültige Adresse',
     saveBtn: 'Speichern',
     diagnosticsDownload: 'Diagnosepaket herunterladen (ohne Tokens & Codes)',
+    outboxTitle: 'Meldungen an Flownt',
+    outboxPending: 'in Zustellung',
+    outboxAwaiting: 'davon warten auf Materialdaten',
+    outboxRejected: 'von Flownt abgelehnt',
+    outboxRejectedHint: 'Flownt hat diese Druckende-Meldungen dauerhaft abgelehnt (z. B. Token geändert, Drucker in Flownt gelöscht). Sie bleiben in der Bridge. Nach der Korrektur in Flownt erneut senden — gesendet wird mit dem aktuellen Token.',
+    outboxRedrive: 'Abgelehnte Meldungen erneut senden',
+    outboxRedriven: (n: number) => n === 1 ? '1 Meldung wird erneut gesendet.' : `${n} Meldungen werden erneut gesendet.`,
   },
   en: {
     bridge: 'Flownt Bridge',
@@ -259,6 +269,13 @@ const T: Record<BridgeLang, Tr> = {
     originsInvalid: 'Invalid address',
     saveBtn: 'Save',
     diagnosticsDownload: 'Download diagnostics (no tokens or codes)',
+    outboxTitle: 'Reports to Flownt',
+    outboxPending: 'being delivered',
+    outboxAwaiting: 'of them waiting for material data',
+    outboxRejected: 'rejected by Flownt',
+    outboxRejectedHint: 'Flownt rejected these job-end reports for good (e.g. token changed, printer deleted in Flownt). They are kept in the bridge. After fixing the cause in Flownt, send them again — they go out with the current token.',
+    outboxRedrive: 'Resend rejected reports',
+    outboxRedriven: (n: number) => n === 1 ? '1 report is being resent.' : `${n} reports are being resent.`,
   },
 } as const;
 
@@ -398,6 +415,21 @@ function accessCodeBanner(printers: PrinterConfig[]): string {
 function getLang(): BridgeLang { return loadMultiConfig().language; }
 function tr(): Tr { return T[getLang()]; }
 
+// Delivery queue to Flownt on the status page: shown while something is pending or was
+// rejected; rejected reports can be re-queued (POST /outbox/redrive).
+function outboxCard(outbox: Outbox, redriven?: number): string {
+  const t = tr();
+  const s = outbox.stats();
+  const done = redriven ? `<div class="ok-banner">${t.outboxRedriven(redriven)}</div>` : '';
+  if (!s.pending && !s.rejected) return done;
+  return `${done}<div class="card card-sm" style="margin-bottom:1rem;${s.rejected ? 'border-color:#ef444460;' : ''}">
+    <div style="font-weight:700;margin-bottom:0.35rem;">📨 ${t.outboxTitle}</div>
+    <div class="info-row">${s.pending} ${t.outboxPending}${s.awaitingMaterial ? ` (${s.awaitingMaterial} ${t.outboxAwaiting})` : ''} · ${s.rejected} ${t.outboxRejected}</div>
+    ${s.rejected ? `<p class="hint" style="margin:0.75rem 0;">${t.outboxRejectedHint}</p>
+    <form method="POST" action="/outbox/redrive"><button type="submit" class="btn">${t.outboxRedrive}</button></form>` : ''}
+  </div>`;
+}
+
 // ── HTML shell ─────────────────────────────────────────────────────────────────
 
 // Every POST form of the setup UI carries the CSRF token (checked in createApp).
@@ -472,7 +504,7 @@ function html(title: string, rawBody: string, autoRefresh = false): string {
 </head>
 <body>
 ${body}
-${autoRefresh ? '<script>setTimeout(() => location.reload(), 8000);</script>' : ''}
+${autoRefresh ? '<script>setTimeout(() => location.replace(location.pathname), 8000);</script>' : ''}
 </body>
 </html>`;
 }
@@ -577,7 +609,7 @@ function statusDot(state: PrinterBridgeState | undefined): string {
     : status === 'error' ? 'red' : 'gray';
 }
 
-function statusPage(): string {
+function statusPage(outbox: Outbox, redriven?: number): string {
   const cfg = loadMultiConfig();
   const t = tr();
 
@@ -709,6 +741,7 @@ function statusPage(): string {
 </div>
 ${linkBanner()}
 ${accessCodeBanner(cfg.printers)}
+${outboxCard(outbox, redriven)}
 <div class="printer-grid">${cards}</div>`, true);
 }
 
@@ -1117,6 +1150,8 @@ export interface AppOptions {
   bindFallback?: boolean;
   /** Override for tests; defaults to the camera relay used in production. */
   cameraRelay?: CameraRelay;
+  /** Override for tests; defaults to the bridge's shared outbox. */
+  outbox?: Outbox;
 }
 
 /** The local printer whose Flownt token matches (constant-time), if any. */
@@ -1147,6 +1182,7 @@ export function createApp(callbacks: ServerCallbacks, options: AppOptions = {}) 
   const isAllowedOrigin = originPolicy(() => loadMultiConfig().allowedOrigins ?? []);
   const isAllowedHost = hostPolicy();
   const cameraRelay = options.cameraRelay ?? new CameraRelay();
+  const outbox = options.outbox ?? getOutbox();
 
   // DNS-rebinding defence: a page on an attacker's domain that resolves to this machine
   // must not be able to read the UI. The camera is exempt: it is token-protected and may
@@ -1452,17 +1488,34 @@ export function createApp(callbacks: ServerCallbacks, options: AppOptions = {}) 
 
   // ── Pages ───────────────────────────────────────────────────────────────────
 
-  app.get('/', (_req, res) => {
+  app.get('/', (req, res) => {
     const cfg = loadMultiConfig();
+    const redriven = Number(req.query.redriven) || undefined;
     // Role not chosen yet: existing installs with printers (e.g. a Pi) keep the status
     // page; fresh installs without printers go to the role choice.
     if (!cfg.role) {
-      if (cfg.printers.length > 0) return res.send(statusPage());
+      if (cfg.printers.length > 0) return res.send(statusPage(outbox, redriven));
       return res.redirect('/role');
     }
     if (cfg.role === 'label') return res.redirect('/label');
     if (cfg.printers.length === 0) return res.redirect('/setup');
-    res.send(statusPage());
+    res.send(statusPage(outbox, redriven));
+  });
+
+  // ── Outbox: re-queue rejected job events ────────────────────────────────────
+  app.post('/outbox/redrive', (req, res) => {
+    let n = 0;
+    try {
+      n = outbox.redrive();
+    } catch (e) {
+      log.error('Re-queueing rejected job events failed:', e);
+      return res.status(500).type('text/plain').send('Re-queueing failed — see the bridge log.');
+    }
+    if (n) {
+      log.info(`${n} rejected job event(s) re-queued from the setup UI (${req.socket.remoteAddress ?? ''})`);
+      outbox.flush().catch(e => log.warn('Outbox flush after re-queue failed:', (e as Error)?.message ?? e));
+    }
+    res.redirect(n ? `/?redriven=${n}` : '/');
   });
 
   // ── Role choice ─────────────────────────────────────────────────────────────

@@ -62,6 +62,29 @@ test('4xx drops the entry (no poisoning), 408/429 are retried', async () => {
   assert.equal(ob.stats().pending, 0);
 });
 
+test('rejected entries can be re-driven: back in the queue, fresh attempts, dead-letter file cleared', async () => {
+  const dir = tempDir(), clock = new Clock(), be = new FakeBackend();
+  const ob = new Outbox(join(dir, 'outbox.json'), be.send, clock.now);
+  assert.equal(ob.redrive(), 0, 'nothing to re-drive');
+  be.respond = () => 401;
+  ob.enqueue('p1', 'P1', body('a'));
+  ob.enqueue('p1', 'P1', body('b'));
+  await ob.flush();
+  assert.deepEqual(ob.stats(), { pending: 0, oldestAgeS: null, awaitingMaterial: 0, rejected: 2 });
+  ob.setTokenResolver(() => 'rotated-token');
+  clock.t += 60_000;
+  assert.equal(ob.redrive(), 2);
+  assert.deepEqual(ob.stats(), { pending: 2, oldestAgeS: 60, awaitingMaterial: 0, rejected: 0 });
+  assert.deepEqual(ob.pending().map(e => [e.body.source_job_id, e.attempts, e.lastError]), [['a', 0, undefined], ['b', 0, undefined]]);
+  // Survives a restart on both files.
+  const again = new Outbox(join(dir, 'outbox.json'), be.send, clock.now);
+  assert.deepEqual(again.stats(), { pending: 2, oldestAgeS: 60, awaitingMaterial: 0, rejected: 0 });
+  be.respond = () => 200;
+  await ob.flush();
+  assert.deepEqual(be.delivered().map(b => [b.source_job_id, b.auth_token]), [['a', 'rotated-token'], ['b', 'rotated-token']]);
+  assert.equal(ob.stats().pending, 0);
+});
+
 test('concurrent flushes from several printers send each entry once', async () => {
   const dir = tempDir(), clock = new Clock(), be = new FakeBackend();
   const ob = new Outbox(join(dir, 'outbox.json'), be.send, clock.now);
