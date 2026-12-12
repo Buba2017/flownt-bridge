@@ -94,9 +94,107 @@ resolve_paths() {
   fi
   BIN="$INSTALL_DIR/flownt-bridge"
   ENV_FILE="$INSTALL_DIR/flownt-bridge.env"
+  SUDO_PREFIX=""; [ "$(id -u)" = "0" ] && SUDO_PREFIX="sudo "
+  INSTALLER_CMD="curl -fsSL https://raw.githubusercontent.com/${REPO}/main/install.sh | ${SUDO_PREFIX}FLOWNT_BRIDGE_HOST=0.0.0.0 FLOWNT_BRIDGE_ADMIN_PASSWORD='…' bash"
 }
 
-# ── 2) Download + checksum ────────────────────────────────────────────────────
+# ── 2) Network access (Linux, systemd) ────────────────────────────────────────
+# Since v0.10.0 the bridge binds to loopback unless FLOWNT_BRIDGE_HOST is set; v0.9.5
+# listened on all interfaces. An existing installation that never stored a host would
+# silently lose LAN access on a routine update (review E1), so ask once.
+env_has() { [ -f "$ENV_FILE" ] && grep -q "^$1=" "$ENV_FILE"; }
+env_get() {
+  [ -f "$ENV_FILE" ] || return 0
+  sed -n "s/^$1=\"\{0,1\}\([^\"]*\)\"\{0,1\}\$/\1/p" "$ENV_FILE" | tail -1
+}
+is_loopback_host() {
+  case "$1" in ""|localhost|127.*|::1|"[::1]") return 0 ;; *) return 1 ;; esac
+}
+existing_linux_service() {
+  if [ "$(id -u)" = "0" ]; then
+    [ -f /etc/systemd/system/flownt-bridge.service ]
+  else
+    [ -f "$HOME/.config/systemd/user/flownt-bridge.service" ]
+  fi
+}
+# /dev/tty is readable by permission even without a controlling terminal; only an
+# actual open tells us whether someone can answer (curl | bash from a terminal: yes;
+# cron, CI, a pipe without terminal: no).
+have_tty() { ( : < /dev/tty ) 2>/dev/null; }
+
+# Sets FLOWNT_BRIDGE_ADMIN_PASSWORD from the terminal: hidden input, twice, 8+ chars.
+read_admin_password() {
+  local P1 P2 TRY
+  for TRY in 1 2 3; do
+    printf 'Admin-Passwort für die Web-Oberfläche (mind. 8 Zeichen): ' > /dev/tty
+    IFS= read -rs P1 < /dev/tty; printf '\n' > /dev/tty
+    if [ "${#P1}" -lt 8 ]; then say "  ${YELLOW}Zu kurz, mindestens 8 Zeichen.${NC}"; continue; fi
+    printf 'Passwort wiederholen: ' > /dev/tty
+    IFS= read -rs P2 < /dev/tty; printf '\n' > /dev/tty
+    if [ "$P1" != "$P2" ]; then say "  ${YELLOW}Die Passwörter stimmen nicht überein.${NC}"; continue; fi
+    FLOWNT_BRIDGE_ADMIN_PASSWORD="$P1"
+    return 0
+  done
+  say "${RED}Kein gültiges Passwort eingegeben. Abbruch, es wurde nichts geändert.${NC}"
+  exit 1
+}
+
+ask_network_access() {
+  [ "$PLATFORM" = "linux" ] || return 0
+  [ -z "${FLOWNT_BRIDGE_HOST:-}" ] || return 0   # passed explicitly
+  ! env_has FLOWNT_BRIDGE_HOST || return 0        # decided on an earlier run, keep it
+  existing_linux_service || return 0              # fresh install: loopback, hint at the end
+  say "${BOLD}Bestehende Installation gefunden.${NC} Seit v0.10.0 ist die Web-Oberfläche standardmäßig nur"
+  say "noch auf diesem Gerät erreichbar (127.0.0.1), nicht mehr im ganzen Netzwerk."
+  if have_tty; then
+    local ANSWER
+    printf 'Soll die Bridge weiterhin aus dem Netzwerk erreichbar sein (z. B. vom Laptop auf den Pi)? [j/N] ' > /dev/tty
+    IFS= read -r ANSWER < /dev/tty
+    case "$ANSWER" in
+      j|J|ja|Ja|JA|y|Y|yes|Yes)
+        FLOWNT_BRIDGE_HOST="0.0.0.0"
+        if [ -z "${FLOWNT_BRIDGE_ADMIN_PASSWORD:-}" ] && ! env_has FLOWNT_BRIDGE_ADMIN_PASSWORD; then
+          say "  Dafür ist ein Admin-Passwort Pflicht. Die Oberfläche fragt es beim Aufruf ab."
+          read_admin_password
+        fi
+        say "${GREEN}✓ Netzfreigabe wird in ${ENV_FILE} gespeichert${NC} (bleibt bei Updates erhalten)"
+        ;;
+      *)
+        say "  Ok, nur auf diesem Gerät. Freigeben geht jederzeit später, siehe Hinweis am Ende."
+        ;;
+    esac
+  else
+    say ""
+    say "${YELLOW}${BOLD}⚠ Kein Terminal für Rückfragen.${NC}${YELLOW} Nach diesem Update ist die Oberfläche nur noch auf diesem${NC}"
+    say "${YELLOW}  Gerät erreichbar.${NC} Soll sie weiter aus dem Netzwerk erreichbar sein, den Installer so"
+    say "  ausführen (Passwort frei wählen, mindestens 8 Zeichen):"
+    say ""
+    say "    ${BOLD}${INSTALLER_CMD}${NC}"
+    say ""
+  fi
+}
+
+# A LAN bind without an admin password leaves the setup UI open to everyone on the
+# network, so the installer refuses it (README: password mandatory on the LAN).
+check_network_settings() {
+  [ "$PLATFORM" = "linux" ] || return 0
+  local HOST
+  HOST="${FLOWNT_BRIDGE_HOST:-$(env_get FLOWNT_BRIDGE_HOST)}"
+  ! is_loopback_host "$HOST" || return 0
+  [ -z "${FLOWNT_BRIDGE_ADMIN_PASSWORD:-}" ] || return 0
+  ! env_has FLOWNT_BRIDGE_ADMIN_PASSWORD || return 0
+  say "${RED}Abbruch: FLOWNT_BRIDGE_HOST=${HOST}, aber kein Admin-Passwort.${NC}"
+  say "  Mit dieser Adresse ist die Web-Oberfläche aus dem Netzwerk erreichbar; ohne Passwort"
+  say "  könnte jeder im Netz Drucker und Einstellungen ändern. Es wurde nichts geändert."
+  say "  Entweder beides zusammen übergeben (wird in ${ENV_FILE} gespeichert):"
+  say "    ${INSTALLER_CMD}"
+  if [ -z "${FLOWNT_BRIDGE_HOST:-}" ]; then
+    say "  Oder die Zeile FLOWNT_BRIDGE_HOST=… aus ${ENV_FILE} löschen (dann nur dieses Gerät)."
+  fi
+  exit 1
+}
+
+# ── 3) Download + checksum ────────────────────────────────────────────────────
 checksum_fail() {
   say "${RED}Prüfsummen-Fehler:${NC} $1"
   say "  Die Binary wurde NICHT installiert. Bitte später erneut versuchen oder melden:"
@@ -141,7 +239,7 @@ download_binary() {
   say "${GREEN}✓ Binary installiert:${NC} $BIN"
 }
 
-# ── 3) Autostart + start ──────────────────────────────────────────────────────
+# ── 4) Autostart + start ──────────────────────────────────────────────────────
 install_macos() {
   PLIST="$HOME/Library/LaunchAgents/app.flownt.bridge.plist"
   mkdir -p "$HOME/Library/LaunchAgents"
@@ -232,7 +330,7 @@ EnvironmentFile=-$ENV_FILE"
   fi
 }
 
-# ── 4) Did the service actually start? ────────────────────────────────────────
+# ── 5) Did the service actually start? ────────────────────────────────────────
 # systemd reports a Type=simple unit as active right after `restart` even if the
 # binary dies a moment later (then "activating (auto-restart)"), so check twice.
 service_running() {
@@ -266,15 +364,11 @@ wait_for_service() {
   exit 1
 }
 
-# ── 5) Address + summary ──────────────────────────────────────────────────────
+# ── 6) Address + summary ──────────────────────────────────────────────────────
 print_summary() {
-  local IP="localhost" LAN=0 BIND
-  if [ "$PLATFORM" = "linux" ] && [ -f "$ENV_FILE" ]; then
-    BIND="$(sed -n 's/^FLOWNT_BRIDGE_HOST="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "$ENV_FILE" | tail -1)"
-    case "$BIND" in
-      ""|localhost|127.*|::1|"[::1]") ;;
-      *) LAN=1; IP="$(hostname -I 2>/dev/null | awk '{print $1}')"; IP="${IP:-localhost}" ;;
-    esac
+  local IP="localhost" LAN=0
+  if [ "$PLATFORM" = "linux" ] && ! is_loopback_host "$(env_get FLOWNT_BRIDGE_HOST)"; then
+    LAN=1; IP="$(hostname -I 2>/dev/null | awk '{print $1}')"; IP="${IP:-localhost}"
   fi
   say ""
   say "${GREEN}${BOLD}✓ Flownt Bridge läuft!${NC}"
@@ -288,8 +382,8 @@ print_summary() {
     say "  ${YELLOW}Die Oberfläche ist nur auf diesem Gerät erreichbar (127.0.0.1).${NC} Von einem anderen Rechner:"
     say "    ssh -L ${PORT}:127.0.0.1:${PORT} $(id -un)@$(hostname)   →   http://localhost:${PORT}"
     say "  Oder fürs ganze Heimnetz freigeben (mit Passwort):"
-    say "    curl -fsSL https://raw.githubusercontent.com/${REPO}/main/install.sh | sudo FLOWNT_BRIDGE_HOST=0.0.0.0 FLOWNT_BRIDGE_ADMIN_PASSWORD='…' bash"
-  elif [ "$LAN" = "1" ] && ! grep -q '^FLOWNT_BRIDGE_ADMIN_PASSWORD=' "$ENV_FILE"; then
+    say "    ${INSTALLER_CMD}"
+  elif [ "$LAN" = "1" ] && ! env_has FLOWNT_BRIDGE_ADMIN_PASSWORD; then
     say ""
     say "  ${YELLOW}Achtung: im Netzwerk erreichbar, aber ohne Admin-Passwort.${NC} Setze FLOWNT_BRIDGE_ADMIN_PASSWORD."
   fi
@@ -303,6 +397,8 @@ main() {
   detect_platform
   resolve_release
   resolve_paths
+  ask_network_access
+  check_network_settings
   download_binary
   if [ "$PLATFORM" = "macos" ]; then
     install_macos
