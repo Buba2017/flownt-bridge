@@ -12,7 +12,7 @@ LAN-only-Modus zu versetzen. Ob die Kamera verfügbar ist, hängt von Modell und
 2. Für P1P/P1S und A1/A1 mini ist keine weitere Software nötig.
 3. Für X1 und andere RTSP-Modelle FFmpeg auf dem **Rechner der Bridge** installieren:
    - macOS: `brew install ffmpeg`
-   - Debian / Raspberry Pi OS: `sudo apt install ffmpeg`
+   - Debian / Raspberry Pi OS: `sudo apt update && sudo apt install ffmpeg`
    - Windows: FFmpeg installieren und `ffmpeg.exe` in den `PATH` des Bridge-Prozesses legen.
 
    Findet der Autostart FFmpeg nicht, `FLOWNT_FFMPEG_PATH` auf den vollständigen Pfad der
