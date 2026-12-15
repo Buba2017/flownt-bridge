@@ -13,6 +13,8 @@ fi
 
 echo "Stoppe und entferne Flownt Bridge..."
 
+systemctl disable --now flownt-bridge-update.timer 2>/dev/null || true   # automatic updates (install.sh)
+rm -f /etc/systemd/system/flownt-bridge-update.timer /etc/systemd/system/flownt-bridge-update.service
 systemctl stop $SERVICE 2>/dev/null || true
 systemctl disable $SERVICE 2>/dev/null || true
 rm -f /etc/systemd/system/$SERVICE.service

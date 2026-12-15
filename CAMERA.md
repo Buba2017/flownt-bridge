@@ -15,8 +15,10 @@ LAN-only-Modus zu versetzen. Ob die Kamera verfügbar ist, hängt von Modell und
    - Debian / Raspberry Pi OS: `sudo apt update && sudo apt install ffmpeg`
    - Windows: FFmpeg installieren und `ffmpeg.exe` in den `PATH` des Bridge-Prozesses legen.
 
-   Findet der Autostart FFmpeg nicht, `FLOWNT_FFMPEG_PATH` auf den vollständigen Pfad der
-   ausführbaren Datei setzen.
+   Auf einem Raspberry Pi oder Debian-/Ubuntu-Server mit `sudo` installiert der Installer FFmpeg
+   seit Dezember 2026 automatisch mit (abschaltbar mit `FLOWNT_SKIP_FFMPEG=1`). Findet der
+   Autostart FFmpeg nicht, `FLOWNT_FFMPEG_PATH` auf den vollständigen Pfad der ausführbaren
+   Datei setzen.
 4. In Flownt unter **Drucker & Geräte** auf der Druckerkarte die Kamera öffnen (**Live-Kamera öffnen**).
 5. Läuft die Bridge auf einem anderen Rechner, dessen Adresse eingeben, z. B.
    `http://192.168.1.50:7432`. Die IP-Adresse des Druckers ist nicht die Adresse der Bridge.

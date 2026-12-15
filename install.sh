@@ -14,8 +14,14 @@
 #   curl -fsSL …/install.sh | sudo FLOWNT_BRIDGE_HOST=0.0.0.0 FLOWNT_BRIDGE_ADMIN_PASSWORD='…' bash
 #
 # Supported: FLOWNT_BRIDGE_HOST, FLOWNT_BRIDGE_ADMIN_PASSWORD, FLOWNT_ALLOWED_ORIGINS,
-# FLOWNT_EDGE_URL, FLOWNT_BRIDGE_ALLOWED_HOSTS. Without FLOWNT_BRIDGE_HOST the bridge
-# listens on this computer only (127.0.0.1).
+# FLOWNT_EDGE_URL, FLOWNT_BRIDGE_ALLOWED_HOSTS, FLOWNT_AUTO_UPDATE. Without
+# FLOWNT_BRIDGE_HOST the bridge listens on this computer only (127.0.0.1).
+#
+# Root installs on Debian-based Linux (Raspberry Pi OS, Ubuntu) also install FFmpeg via apt
+# for the camera of RTSP printers (X1, P2, H2, X2); FLOWNT_SKIP_FFMPEG=1 skips that. They
+# get a daily systemd timer that updates the bridge to the latest release (checksum
+# verified, never during a print, rollback when the new binary does not start);
+# FLOWNT_AUTO_UPDATE=0 turns it off. Both are no-ops on macOS and for user installs.
 #
 # The binary is verified against the release's SHA256SUMS; the install stops if it does
 # not match. FLOWNT_VERSION=v0.10.0 installs a specific release; FLOWNT_SKIP_CHECKSUM=1
@@ -236,7 +242,175 @@ download_binary() {
   chmod +x "$BIN"
   # Defensive: strip a quarantine flag should one exist anyway (macOS)
   [ "$PLATFORM" = "macos" ] && xattr -d com.apple.quarantine "$BIN" 2>/dev/null || true
+  # Installed release for the updater (fallback when the bridge is not running).
+  if [ -n "${TAG:-}" ]; then printf '%s\n' "$TAG" > "$INSTALL_DIR/VERSION"; fi
   say "${GREEN}✓ Binary installiert:${NC} $BIN"
+}
+
+# ── 3b) FFmpeg for RTSP cameras (Linux root install, apt) ─────────────────────
+# X1, P2, H2 and X2 stream RTSP; the bridge needs ffmpeg in the PATH for them (CAMERA.md).
+# A missing ffmpeg was the most common camera support case on the Pi, so a root install
+# on a Debian-based system installs it. Never fatal: the bridge works without it.
+FFMPEG_HINT=0
+install_ffmpeg() {
+  local FF="${FLOWNT_FFMPEG_PATH:-ffmpeg}"
+  command -v "$FF" >/dev/null 2>&1 && return 0
+  [ "${FLOWNT_SKIP_FFMPEG:-}" != "1" ] || return 0
+  if [ "$PLATFORM" != "linux" ] || [ "$(id -u)" != "0" ] || ! command -v apt-get >/dev/null 2>&1; then
+    FFMPEG_HINT=1; return 0
+  fi
+  say "Installiere ${BOLD}FFmpeg${NC} für die Kamera von X1/P2/H2/X2 (apt, kann ein paar Minuten dauern) …"
+  if (apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ffmpeg) >/dev/null; then
+    say "${GREEN}✓ FFmpeg installiert${NC}"
+  else
+    say "${YELLOW}⚠ FFmpeg konnte nicht installiert werden.${NC} Die Bridge läuft trotzdem; für die Kamera später:"
+    say "    sudo apt update && sudo apt install -y ffmpeg"
+  fi
+}
+
+# ── 3c) Automatic updates (Linux root install, systemd timer) ─────────────────
+# A Pi in the corner never gets a manual update. The timer runs update.sh once a day;
+# the script checks the latest release, verifies SHA256SUMS, skips while a print is
+# running and restores the previous binary when the new one does not start. Root
+# installs always live in /opt/flownt-bridge, so the paths below are literal.
+normalize_auto_update() {
+  case "${FLOWNT_AUTO_UPDATE:-}" in
+    0|false|no|nein|off|aus) FLOWNT_AUTO_UPDATE=0 ;;
+    *) FLOWNT_AUTO_UPDATE=1 ;;
+  esac
+}
+ask_auto_update() {
+  [ "$PLATFORM" = "linux" ] && [ "$(id -u)" = "0" ] || return 0
+  if [ -n "${FLOWNT_AUTO_UPDATE:-}" ]; then normalize_auto_update; return 0; fi   # passed explicitly
+  if env_has FLOWNT_AUTO_UPDATE; then
+    FLOWNT_AUTO_UPDATE="$(env_get FLOWNT_AUTO_UPDATE)"; normalize_auto_update; return 0   # decided earlier
+  fi
+  if have_tty; then
+    local ANSWER
+    printf 'Automatische Updates einrichten (täglich nachts, nie während eines Drucks)? [J/n] ' > /dev/tty
+    IFS= read -r ANSWER < /dev/tty
+    case "$ANSWER" in
+      n|N|nein|Nein|NEIN|no|No) FLOWNT_AUTO_UPDATE=0; say "  Ok, Updates von Hand (Installer erneut ausführen)." ;;
+      *) FLOWNT_AUTO_UPDATE=1 ;;
+    esac
+  else
+    FLOWNT_AUTO_UPDATE=1
+    say "Automatische Updates werden eingerichtet (abschalten: FLOWNT_AUTO_UPDATE=0 beim Installer)."
+  fi
+}
+
+UPDATER=/opt/flownt-bridge/update.sh
+write_updater() {
+  cat > "$UPDATER" <<'EOF'
+#!/usr/bin/env bash
+# Flownt Bridge — unattended update, run by flownt-bridge-update.timer.
+# Written by install.sh on every install; do not edit, changes are overwritten.
+# Compares the running version with the latest release, verifies SHA256SUMS, skips
+# while a print is running, restarts the service and restores the previous binary
+# when the new one does not start. Output goes to the journal (flownt-bridge-update).
+set -euo pipefail
+REPO="@REPO@"; ASSET="@ASSET@"
+INSTALL_DIR=/opt/flownt-bridge
+BIN="$INSTALL_DIR/flownt-bridge"; ENV_FILE="$INSTALL_DIR/flownt-bridge.env"; VERSION_FILE="$INSTALL_DIR/VERSION"
+PORT="$(sed -n 's/^FLOWNT_BRIDGE_PORT="\{0,1\}\([0-9]*\)"\{0,1\}$/\1/p' "$ENV_FILE" 2>/dev/null | tail -1)"; PORT="${PORT:-7432}"
+log() { echo "$*"; }
+fail() { log "ERROR: $*"; rm -f /opt/flownt-bridge/flownt-bridge.tmp; exit 1; }
+running() { systemctl is-active --quiet flownt-bridge; }
+
+# Installed version: the running bridge knows best (/healthz is open on loopback);
+# the file written by the installer is the fallback while the service is down.
+HEALTH="$(curl -fsS --max-time 5 "http://127.0.0.1:${PORT}/healthz" 2>/dev/null || true)"
+CURRENT="$(printf '%s' "$HEALTH" | sed -n 's/.*"bridge_version": *"\([^"]*\)".*/\1/p')"
+[ -n "$CURRENT" ] || CURRENT="$(cat "$VERSION_FILE" 2>/dev/null || true)"
+CURRENT="${CURRENT#v}"
+
+TAG="$(curl -fsSLI --max-time 20 -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest" 2>/dev/null | sed -n 's#.*/releases/tag/##p' || true)"
+[ -n "$TAG" ] || { log "Release lookup failed (no network?). Trying again tomorrow."; exit 0; }
+if [ "${TAG#v}" = "$CURRENT" ]; then log "Up to date (${TAG})."; exit 0; fi
+
+# Never interrupt a print: the restart would drop monitoring and an open camera stream.
+if printf '%s' "$HEALTH" | grep -Eq '"status": *"(printing|paused)"'; then
+  log "Update to ${TAG} available, but a print is running. Trying again tomorrow."
+  exit 0
+fi
+
+log "Updating ${CURRENT:-unknown} -> ${TAG} ..."
+BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
+curl -fsSL --max-time 900 "${BASE_URL}/${ASSET}" -o "$BIN.tmp" || fail "download of ${ASSET} failed."
+SUMS="$(curl -fsSL --max-time 60 "${BASE_URL}/SHA256SUMS")" || fail "SHA256SUMS for ${TAG} not found."
+EXPECTED="$(printf '%s\n' "$SUMS" | awk -v f="$ASSET" '$2 == f || $2 == "*" f { print tolower($1); exit }')"
+[ -n "$EXPECTED" ] || fail "no entry for ${ASSET} in SHA256SUMS."
+ACTUAL="$(sha256sum "$BIN.tmp" | awk '{ print tolower($1) }')"
+[ "$ACTUAL" = "$EXPECTED" ] || fail "checksum mismatch for ${ASSET} (expected ${EXPECTED}, got ${ACTUAL}). Nothing changed."
+chmod +x "$BIN.tmp"
+
+cp -p "$BIN" "$BIN.prev"
+mv "$BIN.tmp" "$BIN"
+systemctl restart flownt-bridge
+# Type=simple is "active" right after restart even if the binary dies a moment later.
+sleep 3
+if running && sleep 5 && running; then
+  printf '%s\n' "$TAG" > "$VERSION_FILE"
+  log "Updated to ${TAG}."
+  exit 0
+fi
+log "ERROR: the bridge does not run after the update to ${TAG}. Restoring the previous version."
+journalctl -u flownt-bridge -n 20 --no-pager 2>/dev/null || true
+mv "$BIN.prev" "$BIN"
+systemctl restart flownt-bridge
+sleep 3
+if running; then log "Previous version restored and running. Please report: https://github.com/${REPO}/issues"
+else log "ERROR: the previous version does not start either. Check: journalctl -u flownt-bridge -n 50"; fi
+exit 1
+EOF
+  sed -i -e "s#@REPO@#${REPO}#g" -e "s#@ASSET@#${ASSET}#g" "$UPDATER"
+  chmod 755 "$UPDATER"
+}
+
+install_update_timer() {
+  [ "$PLATFORM" = "linux" ] && [ "$(id -u)" = "0" ] || return 0
+  if [ "${FLOWNT_AUTO_UPDATE:-1}" = "0" ]; then
+    if [ -f /etc/systemd/system/flownt-bridge-update.timer ]; then
+      systemctl disable --now flownt-bridge-update.timer 2>/dev/null || true
+      rm -f /etc/systemd/system/flownt-bridge-update.timer /etc/systemd/system/flownt-bridge-update.service /opt/flownt-bridge/update.sh
+      systemctl daemon-reload
+      say "Automatische Updates abgeschaltet."
+    fi
+    AUTO_UPDATE_HINT="aus (einschalten: Installer mit FLOWNT_AUTO_UPDATE=1 erneut ausführen)"
+    return 0
+  fi
+  write_updater
+  cat > /etc/systemd/system/flownt-bridge-update.service <<EOF
+[Unit]
+Description=Flownt Bridge — Update auf das neueste Release
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=$UPDATER
+SyslogIdentifier=flownt-bridge-update
+EOF
+  cat > /etc/systemd/system/flownt-bridge-update.timer <<EOF
+[Unit]
+Description=Flownt Bridge — tägliche Update-Prüfung
+
+[Timer]
+OnCalendar=*-*-* 04:00:00
+RandomizedDelaySec=2h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+  systemctl daemon-reload
+  if ! systemctl enable --now flownt-bridge-update.timer >/dev/null 2>&1; then
+    say "${YELLOW}⚠ Update-Timer konnte nicht aktiviert werden${NC} (systemctl status flownt-bridge-update.timer). Die Bridge läuft trotzdem."
+    AUTO_UPDATE_HINT="Timer nicht aktiv, siehe Hinweis oben"
+    return 0
+  fi
+  say "${GREEN}✓ Automatische Updates eingerichtet${NC} (täglich zwischen 4 und 6 Uhr, nie während eines Drucks)"
+  AUTO_UPDATE_HINT="täglich 4–6 Uhr · Log: journalctl -u flownt-bridge-update · aus: FLOWNT_AUTO_UPDATE=0"
 }
 
 # ── 4) Autostart + start ──────────────────────────────────────────────────────
@@ -269,7 +443,7 @@ EOF
 write_env_file() {
   local VAR VAL ESC OLD_UMASK
   OLD_UMASK="$(umask)"; umask 077   # the file may hold the admin password
-  for VAR in FLOWNT_BRIDGE_HOST FLOWNT_BRIDGE_ADMIN_PASSWORD FLOWNT_ALLOWED_ORIGINS FLOWNT_EDGE_URL FLOWNT_BRIDGE_ALLOWED_HOSTS; do
+  for VAR in FLOWNT_BRIDGE_HOST FLOWNT_BRIDGE_ADMIN_PASSWORD FLOWNT_ALLOWED_ORIGINS FLOWNT_EDGE_URL FLOWNT_BRIDGE_ALLOWED_HOSTS FLOWNT_AUTO_UPDATE; do
     VAL="${!VAR:-}"
     [ -z "$VAL" ] && continue
     touch "$ENV_FILE"
@@ -309,6 +483,7 @@ EnvironmentFile=-$ENV_FILE"
     # case), so the new binary takes effect immediately
     systemctl restart flownt-bridge
     say "${GREEN}✓ Autostart eingerichtet${NC} (systemd System-Service als '$SVC_USER')"
+    install_update_timer
     SYSTEMCTL=(systemctl); JOURNALCTL=(journalctl)
     RUN_HINT="sudo systemctl stop flownt-bridge"
     LOG_HINT="journalctl -fu flownt-bridge"
@@ -377,6 +552,15 @@ print_summary() {
   say "  Dort wählst du, was diese Bridge tun soll (Drucker überwachen / Etiketten drucken)."
   say "  Logs:            ${LOG_HINT}"
   say "  Stoppen:         ${RUN_HINT}"
+  [ -z "${AUTO_UPDATE_HINT:-}" ] || say "  Updates:         ${AUTO_UPDATE_HINT}"
+  if [ "$FFMPEG_HINT" = "1" ]; then
+    say ""
+    if [ "$PLATFORM" = "macos" ]; then
+      say "  ${YELLOW}Für die Kamera von X1/P2/H2/X2 fehlt FFmpeg:${NC} brew install ffmpeg (siehe CAMERA.md)"
+    else
+      say "  ${YELLOW}Für die Kamera von X1/P2/H2/X2 fehlt FFmpeg:${NC} sudo apt update && sudo apt install -y ffmpeg (siehe CAMERA.md)"
+    fi
+  fi
   if [ "$PLATFORM" = "linux" ] && [ "$LAN" = "0" ]; then
     say ""
     say "  ${YELLOW}Die Oberfläche ist nur auf diesem Gerät erreichbar (127.0.0.1).${NC} Von einem anderen Rechner:"
@@ -398,8 +582,10 @@ main() {
   resolve_release
   resolve_paths
   ask_network_access
+  ask_auto_update
   check_network_settings
   download_binary
+  install_ffmpeg
   if [ "$PLATFORM" = "macos" ]; then
     install_macos
   else

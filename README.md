@@ -63,11 +63,20 @@ ausführen:
 curl -fsSL https://raw.githubusercontent.com/Buba2017/flownt-bridge/main/install.sh | sudo bash
 ```
 
+Mit `sudo` auf einem Debian-basierten System (Raspberry Pi OS, Ubuntu) installiert der Installer
+außerdem FFmpeg über `apt` (für die Kamera von X1, P2, H2 und X2, siehe [CAMERA.md](CAMERA.md))
+und richtet [automatische Updates](#automatische-updates) ein. Beides fragt er nicht ab,
+schlägt die FFmpeg-Installation fehl, läuft die Bridge trotzdem.
+
 Weitere Installer-Optionen:
 
 - `FLOWNT_VERSION=v<x.y.z>` installiert ein bestimmtes Release.
 - `FLOWNT_SKIP_CHECKSUM=1` überspringt die Prüfsumme. Nur für ältere Releases gedacht, die ohne
   `SHA256SUMS` veröffentlicht wurden.
+- `FLOWNT_SKIP_FFMPEG=1` lässt FFmpeg weg (nur Linux mit `sudo`).
+- `FLOWNT_AUTO_UPDATE=0` richtet keine automatischen Updates ein bzw. schaltet sie wieder ab;
+  `FLOWNT_AUTO_UPDATE=1` schaltet sie ohne Rückfrage ein (nur Linux mit `sudo`). Die Antwort wird
+  in `flownt-bridge.env` gespeichert und beim nächsten Lauf nicht erneut gefragt.
 - Unter Linux übernimmt der Installer Einstellungen für den Dienst, siehe
   [Betrieb auf einem Server](#betrieb-auf-einem-server-und-eigene-flownt-instanz).
 
@@ -75,6 +84,30 @@ Weitere Installer-Optionen:
 
 Denselben Installer-Befehl erneut ausführen. Drucker, Kopplung und Access Codes bleiben
 erhalten, unter Linux auch die Einstellungen in `flownt-bridge.env`.
+
+#### Automatische Updates
+
+Auf einem Raspberry Pi oder Linux-Server (Installation mit `sudo`) fragt der Installer einmal,
+ob die Bridge sich selbst aktuell halten soll; ohne Terminal richtet er es ein und sagt das.
+Dann prüft ein systemd-Timer (`flownt-bridge-update.timer`) täglich zwischen 4 und 6 Uhr, ob
+es ein neueres Release gibt. Das Update-Skript `/opt/flownt-bridge/update.sh`:
+
+- vergleicht die laufende Version (`/healthz`) mit dem neuesten Release und tut sonst nichts;
+- **wartet, solange ein Druck läuft oder pausiert ist**, und versucht es am nächsten Tag wieder,
+  damit der Neustart weder die Überwachung noch einen offenen Kamera-Stream unterbricht;
+- lädt die Binary und prüft sie gegen die `SHA256SUMS` des Releases, bei Abweichung ändert es nichts;
+- startet den Dienst neu und prüft zweimal, ob er läuft. Startet die neue Version nicht, stellt es
+  die vorherige Binary wieder her (`flownt-bridge.prev`) und meldet das im Log.
+
+```bash
+systemctl list-timers flownt-bridge-update.timer      # nächster Lauf
+journalctl -u flownt-bridge-update -n 30              # was die letzten Läufe getan haben
+sudo systemctl start flownt-bridge-update.service     # jetzt prüfen und ggf. aktualisieren
+```
+
+Abschalten: den Installer mit `FLOWNT_AUTO_UPDATE=0` erneut ausführen (entfernt Timer und Skript),
+einschalten mit `FLOWNT_AUTO_UPDATE=1`. Für macOS, Windows und Linux-Installationen ohne `sudo`
+gibt es keine automatischen Updates; dort den Installer erneut ausführen.
 
 **Raspberry Pi und Linux-Server, Update von 0.9.x:** Seit 0.10.0 ist die Web-Oberfläche
 standardmäßig nur noch auf dem Gerät selbst erreichbar (`127.0.0.1`), nicht mehr im ganzen
@@ -252,8 +285,9 @@ die Werte müssen in der Umgebung des Prozesses stehen, z. B. über systemd `Env
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn` oder `error` |
 
 **Einstellungen über den Installer (nur Linux):** Der Installer speichert `FLOWNT_BRIDGE_HOST`,
-`FLOWNT_BRIDGE_ADMIN_PASSWORD`, `FLOWNT_ALLOWED_ORIGINS`, `FLOWNT_EDGE_URL` und
-`FLOWNT_BRIDGE_ALLOWED_HOSTS` in `flownt-bridge.env` neben der Binary (Dateirechte 0600). Die
+`FLOWNT_BRIDGE_ADMIN_PASSWORD`, `FLOWNT_ALLOWED_ORIGINS`, `FLOWNT_EDGE_URL`,
+`FLOWNT_BRIDGE_ALLOWED_HOSTS` und seine Antwort zu `FLOWNT_AUTO_UPDATE` (nur für den Installer
+selbst, die Bridge liest sie nicht) in `flownt-bridge.env` neben der Binary (Dateirechte 0600). Die
 Datei bleibt bei Updates erhalten. Alle anderen Variablen trägst du selbst in diese Datei ein.
 Die Installer für macOS und Windows speichern keine Umgebungsvariablen.
 
@@ -363,7 +397,8 @@ Den Linux-System-Dienst entfernen:
 curl -fsSL https://raw.githubusercontent.com/Buba2017/flownt-bridge/main/uninstall.sh | sudo bash
 ```
 
-Das Skript stoppt den Dienst und löscht `/opt/flownt-bridge` samt `flownt-bridge.env`. Der
+Das Skript stoppt den Dienst und den Update-Timer und löscht `/opt/flownt-bridge` samt
+`flownt-bridge.env`, `update.sh` und `VERSION`. Der
 Ordner `.flownt-bridge` mit der Konfiguration im Home-Verzeichnis des Dienst-Benutzers bleibt
 erhalten. Für macOS, Windows und den Linux-User-Dienst gibt es kein Deinstallationsskript.
 
