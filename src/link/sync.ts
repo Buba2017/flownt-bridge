@@ -132,12 +132,16 @@ export function reconcile(res: BridgeSyncResponse, cb: LinkCallbacks, guard: Rem
     const url = r.adapter_url || kept || announced || '';
     if (announced && r.adapter_url && announced !== r.adapter_url) warnMoved(r.device_serial, r.adapter_url, announced);
     if (local) {
+      // A printer set up in the bridge before pairing may carry a serial Flownt does not
+      // know yet; an empty serial from Flownt must not wipe it (the adapter cannot start
+      // without one). Flownt's serial wins whenever it has one.
+      const serial = r.device_serial || local.adapterSerial || '';
       const changed = local.name !== r.name || local.adapterType !== r.adapter_type || local.adapterUrl !== url
-        || local.adapterSerial !== r.device_serial || local.flowntAuthToken !== r.auth_token
+        || local.adapterSerial !== serial || local.flowntAuthToken !== r.auth_token
         || local.flowntPrinterId !== r.printer_id || !local.managed;
       if (changed) {
         Object.assign(local, {
-          name: r.name, adapterType: r.adapter_type, adapterUrl: url, adapterSerial: r.device_serial,
+          name: r.name, adapterType: r.adapter_type, adapterUrl: url, adapterSerial: serial,
           flowntAuthToken: r.auth_token, flowntPrinterId: r.printer_id, managed: true,
         });
         updated.push(local);

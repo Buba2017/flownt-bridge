@@ -337,3 +337,22 @@ test('a LAN announcement never replaces a known printer address', () => {
   reconcile(response([...PRINTERS, fresh, { ...remote('f7', 'S7'), adapter_url: '' }]), cb, new RemovalGuard(() => 0));
   assert.equal(loadMultiConfig().printers.find(p => p.flowntPrinterId === 'f7')?.adapterUrl, '10.0.0.7');
 });
+
+test('an empty serial from Flownt does not wipe the serial of a printer set up before pairing', () => {
+  seedConfig();
+  const { cb } = recorder();
+  // Legacy printer (token-based setup) matched by its auth token: Flownt has no serial yet.
+  const path = join(home, '.flownt-bridge', 'config.json');
+  const saved = JSON.parse(readFileSync(path, 'utf8'));
+  saved.printers.push({ id: 'legacy-x1c', name: 'X1C', flowntAuthToken: remote('f8', '').auth_token, adapterType: 'bambu',
+    adapterUrl: '192.168.178.73', adapterApiKey: 'code-x1c', adapterSerial: '00M00A000000001', pollingIntervalMs: 30000 });
+  writeFileSync(path, JSON.stringify(saved));
+  reconcile(response([...PRINTERS, { ...remote('f8', ''), adapter_url: '192.168.178.73' }]), cb, new RemovalGuard(() => 0));
+  const p = loadMultiConfig().printers.find(x => x.flowntPrinterId === 'f8')!;
+  assert.equal(p.adapterSerial, '00M00A000000001', 'local serial kept');
+  assert.equal(p.adapterApiKey, 'code-x1c', 'access code kept');
+  assert.equal(p.managed, true);
+  // Once Flownt knows a serial, it wins.
+  reconcile(response([...PRINTERS, { ...remote('f8', '00M00A000000002'), adapter_url: '192.168.178.73' }]), cb, new RemovalGuard(() => 0));
+  assert.equal(loadMultiConfig().printers.find(x => x.flowntPrinterId === 'f8')!.adapterSerial, '00M00A000000002');
+});
