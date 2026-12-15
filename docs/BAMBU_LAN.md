@@ -66,6 +66,18 @@ optional; werden sie mitgeschickt, müssen sie zum Token passen, sonst antwortet
   (65535 = keine), wobei der aktive Extruder in den Bits 4–7 von `device.extruder.state` steht.
 - `print.mapping` (während eines Auftrags): ein Eintrag je Slicer-Filament (Index = Filament-ID
   − 1), Wert `(ams_id << 8) | slot`; 65535 = nicht genutzt oder externe Spule.
+- **Zwei externe Spulen (X2D, H2D, gemessen am X2D, Issue #2):** Die externen Spulen sind die
+  Einheiten **254 = links** und **255 = rechts**, sowohl in `snow` (`0xFE00`/`0xFF00` bestückt,
+  `0xFEFF`/`0xFFFF` leer) als auch in `print.mapping` (`65024`/`65280`). Die Extruder-IDs des
+  Druckers zählen **andersherum** (Extruder 0 = rechts, 1 = links), deshalb leitet die Bridge
+  links/rechts aus der Einheit ab, nie aus der Extruder-ID (`externalSpoolExtruder`). `65535` im
+  Mapping ist bei Doppeldüsen-Druckern ein ungenutztes Projekt-Filament, nicht die externe Spule
+  (rechter Druck: `mapping [65535, 65535, 65280]`). `ams.tray_now` stand bei beiden Drucken auf
+  `0` und taugt dort nicht zur Unterscheidung. Beide Spulen stehen in `vir_slot` (nicht `vt_tray`),
+  die Liste zeigt aber nur die Einstellung am Drucker, nicht ob eine Spule hängt. Einzeldüsen-Drucker
+  (X1C: `vt_tray`/`vir_slot` mit id 255) bekommen nie ein `extruder`; dort bleibt 254 die eine
+  externe Spule. Auf dem Draht: `ams_active_extruder` (0/1) neben `ams_active_slot` 254 und
+  `SlotRef.extruder` an den Materialzeilen (Contract 5).
 - `get_version` (`{"info":{"command":"get_version"}}`) listet Module auf; das AMS-Modell ergibt
   sich aus dem Präfix des Modulnamens: `ams/` AMS, `ams_f1/` AMS Lite, `n3f/` AMS 2 Pro,
   `n3s/` AMS HT.

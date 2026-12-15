@@ -1,7 +1,7 @@
 import { join } from 'path';
 import { CONFIG_DIR } from './config.js';
 import type { AmsSlot, FilamentWeight, HmsAlert, JobIds, PrinterSnapshot } from './adapters/types.js';
-import { isTrackedSlot } from './job-materials.js';
+import { EXTERNAL_SLOT, isTrackedSlot } from './job-materials.js';
 import { readJson, removeFile, writeJsonAtomic } from './state-file.js';
 
 // Per-printer job session, persisted next to the config.
@@ -31,6 +31,10 @@ export interface JobSession {
   lastLayer: number | null;
   totalLayers: number | null;
   lastActiveSlot: number | null;
+  /** Which external spool `lastActiveSlot` 254 is on a dual-nozzle printer (0 left, 1 right). */
+  lastActiveExtruder?: 0 | 1 | null;
+  /** The printer has two extruders (absent in sessions written by older bridges). */
+  dualNozzle?: boolean;
   /** Last AMS state seen during the job (colour fallback, tray_uuid per slot). */
   amsSlots: AmsSlot[];
   /** First AMS state seen during the job: with `amsSlots` it gives the RFID remaining-%
@@ -250,7 +254,13 @@ export class JobTracker {
     if (snap.jobIds && Object.keys(snap.jobIds).length) s.jobIds = snap.jobIds;
     if (snap.plateIndex != null) s.plateIndex = snap.plateIndex;
     if (snap.fileInternal !== undefined) s.fileInternal = snap.fileInternal;
-    if (isTrackedSlot(snap.activeMqttSlot)) s.lastActiveSlot = snap.activeMqttSlot!;
+    if (isTrackedSlot(snap.activeMqttSlot)) {
+      s.lastActiveSlot = snap.activeMqttSlot!;
+      // Which external spool (dual nozzle); an AMS tray clears it, a frame without the
+      // extruder block keeps the last known.
+      s.lastActiveExtruder = snap.activeMqttSlot === EXTERNAL_SLOT ? (snap.activeExternalExtruder ?? s.lastActiveExtruder ?? null) : null;
+    }
+    if (snap.dualNozzle) s.dualNozzle = true;
     if (snap.printError !== undefined && snap.printError !== null) s.printError = snap.printError;
     if (snap.hms) s.hms = snap.hms;
     if (snap.stopRequested) s.stopRequested = true;

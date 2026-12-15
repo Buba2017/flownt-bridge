@@ -56,6 +56,9 @@ export interface PendingMaterial {
   finishedAt: number;
   /** Share printed for failed/cancelled jobs (scales full-job weights), null if complete. */
   fraction: number | null;
+  /** Dual-nozzle printer and which external spool was active (contract 5), see MaterialContext. */
+  dualNozzle?: boolean;
+  activeExtruder?: 0 | 1 | null;
   /** Planned print time in minutes (finds earlier runs of the same job as template). */
   estimatedMin?: number | null;
   mapping: number[];

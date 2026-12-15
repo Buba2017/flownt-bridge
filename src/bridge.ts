@@ -108,6 +108,7 @@ function baseBody(cfg: PrinterConfig, snapshot: PrinterSnapshot, eventType: Even
   if (snapshot.powerW != null) body.live_power_w = snapshot.powerW;
   if (snapshot.amsSlots?.length) body.ams_state = snapshot.amsSlots;
   if (snapshot.activeMqttSlot != null) body.ams_active_slot = snapshot.activeMqttSlot;
+  if (snapshot.activeMqttSlot === EXTERNAL_SLOT && snapshot.activeExternalExtruder != null) body.ams_active_extruder = snapshot.activeExternalExtruder;
   if (snapshot.amsHumidity?.length) body.ams_humidity = snapshot.amsHumidity;
   if (snapshot.amsUnits?.length) body.ams_units = snapshot.amsUnits;
   if (snapshot.jobState) body.job_state = snapshot.jobState;
@@ -167,7 +168,7 @@ export function slicerLines(
     grams: fraction == null ? l.grams : Math.round(l.grams * fraction * 100) / 100,
     color: l.color,
     filament_type: l.filamentType ?? null,
-    slotRef: { source: l.source, value: l.filamentIndex },
+    slotRef: l.extruder == null ? { source: l.source, value: l.filamentIndex } : { source: l.source, value: l.filamentIndex, extruder: l.extruder },
     measureSource: fraction == null ? 'slicer_file' : 'estimated_partial',
     estimated_grams: l.grams,
     tray_uuid: trayUuid(l),
@@ -222,10 +223,14 @@ export function buildTerminalBody(
   if (eventType === 'job_failed') body.failure_reason = failureReason(s);
   // Slot the job printed from (the backend uses it for templates of single-filament jobs).
   if (s.lastActiveSlot != null) body.ams_active_slot = s.lastActiveSlot;
+  if (s.lastActiveSlot === EXTERNAL_SLOT && s.lastActiveExtruder != null) body.ams_active_extruder = s.lastActiveExtruder;
 
   // AMS state as seen during the job (the live one may already belong to the next job).
   const jobSlots: AmsSlot[] = s.amsSlots.length ? s.amsSlots : snapshot.amsSlots ?? [];
-  const ctx: MaterialContext = { mapping: s.filamentMapping, activeSlot: s.lastActiveSlot, amsSlots: jobSlots };
+  const ctx: MaterialContext = {
+    mapping: s.filamentMapping, activeSlot: s.lastActiveSlot, amsSlots: jobSlots,
+    dualNozzle: s.dualNozzle, activeExtruder: s.lastActiveExtruder,
+  };
   // Failed / cancelled: only the part printed so far counts.
   const fraction = eventType === 'job_failed' ? printedFraction(s) : null;
   if (eventType === 'job_failed' && fraction === 0) return { body }; // nothing printed
@@ -263,6 +268,7 @@ export function buildTerminalBody(
         serial: cfg.adapterSerial || undefined, jobIds: ids, cloudJob: !!(s.jobIds?.subtaskId || s.jobIds?.jobId),
         startedAt: s.startedAt, finishedAt: end.finishedAt,
         fraction, mapping: s.filamentMapping, activeSlot: s.lastActiveSlot, amsSlots: jobSlots, fallback,
+        dualNozzle: s.dualNozzle, activeExtruder: s.lastActiveExtruder,
         estimatedMin: s.estimatedDurationMin,
       },
     };
@@ -280,7 +286,9 @@ export function materialEnricher(
     if (!pm.fileUnreadable && adapter.refetchJobWeights && pm.printFile) {
       const r = await adapter.refetchJobWeights(pm.printFile, pm.plateIndex);
       if (r.kind === 'ok') {
-        const lines = slicerLines(r.weights, { mapping: pm.mapping, activeSlot: pm.activeSlot, amsSlots: pm.amsSlots }, pm.fraction);
+        const lines = slicerLines(r.weights, {
+          mapping: pm.mapping, activeSlot: pm.activeSlot, amsSlots: pm.amsSlots, dualNozzle: pm.dualNozzle, activeExtruder: pm.activeExtruder,
+        }, pm.fraction);
         if (lines.length) return { lines, source: 'Druckdatei' };
       } else if (r.kind === 'internal' || r.kind === 'missing') {
         pm.fileUnreadable = true;

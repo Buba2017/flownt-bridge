@@ -26,8 +26,11 @@
  * 4 = two-phase logging (`material_pending` on a job end, usage follows as `job_material`),
  * `finished_unseen` for job ends the bridge did not observe, `SlotRef.extruder` for the
  * second external spool of dual-nozzle printers.
+ * 5 = `ams_active_extruder` (which of the two external spools of a dual-nozzle printer is
+ * printing); the bridge now sets `SlotRef.extruder` from the measured X2D encoding
+ * (unit 254 = left, 255 = right; the printer's own extruder ids count the other way round).
  */
-export const CONTRACT_VERSION = 4;
+export const CONTRACT_VERSION = 5;
 
 /**
  * Kanonische Event-Typen, die die Bridge an Flownt sendet.
@@ -124,8 +127,9 @@ export interface SlotRef {
   /**
    * Dual-nozzle printers (X2D, H2D) have one external spool per extruder (contract ≥ 4):
    * `value` 254 with `extruder` 0 = first/left, 1 = second/right. Absent = single-nozzle or
-   * unknown → the printer's (first) external spool. The bridge sets it only once the
-   * printer's encoding of both spools is verified against real frames.
+   * unknown → the printer's (first) external spool. Set by the bridge since contract 5 from
+   * the Bambu tray unit (254 = left, 255 = right), measured on an X2D; never on single-nozzle
+   * printers, where the X1C encodes its only external spool as unit 255.
    */
   extruder?: number;
 }
@@ -227,6 +231,10 @@ export interface IngestBody {
   live_power_w?: number;
   ams_state?: AmsSlot[];
   ams_active_slot?: number;
+  /** Dual-nozzle printers (X2D, H2D), contract ≥ 5: which external spool `ams_active_slot`
+   *  254 refers to — 0 = left (Bambu unit 254), 1 = right (unit 255). Absent when the
+   *  active tray is an AMS slot, on single-nozzle printers, or on older bridges. */
+  ams_active_extruder?: number;
   ams_humidity?: AmsHumidityUnit[];
   ams_units?: AmsUnitInfo[];
   /** Plate preview of the running job (PNG rendered by the slicer, taken from the print

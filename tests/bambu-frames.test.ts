@@ -21,6 +21,22 @@ test('X1C with AMS units 1+2: slots, active tray, HMS', async () => {
   assert.deepEqual(s.filamentMapping, [65535, 65535, 65535, 259]);
 });
 
+test('X2D printing from the left/right external spool: tray 254 plus which spool (Issue #2)', async () => {
+  for (const [name, extruder, mapping] of [
+    ['running-external-left', 0, [65024]],
+    ['running-external-right', 1, [65535, 65535, 65280]],
+  ] as const) {
+    const a = adapter();
+    a.handleMessage(json(loadFrame('x2d', name)));
+    const s = await a.getSnapshot();
+    assert.equal(s.status, 'printing', name);
+    assert.equal(s.activeMqttSlot, 254, name);
+    assert.equal(s.activeExternalExtruder, extruder, name);
+    assert.equal(s.dualNozzle, true, name);
+    assert.deepEqual(s.filamentMapping, mapping, name);
+  }
+});
+
 test('X2D (dual nozzle) mid print: active tray from the active extruder', async () => {
   const a = adapter();
   a.handleMessage(json(loadFrame('x2d', 'running-mid-print')));

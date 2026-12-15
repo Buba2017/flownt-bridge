@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { activeTrayFromExtruder, BambuAdapter } from '../src/adapters/bambu.js';
+import { activeExternalExtruder, activeTrayFromExtruder, BambuAdapter } from '../src/adapters/bambu.js';
 import type { AmsSlot, PrinterSnapshot } from '../src/adapters/types.js';
 import { decodeTrayCode, isTrackedSlot, resolveMaterials, slotLabel } from '../src/job-materials.js';
+import { slicerLines } from '../src/bridge.js';
 import { Clock, FakeBackend, runSteps, tempDir } from './helpers/bridge.js';
 import { json, loadFrame } from './helpers/fixtures.js';
 
@@ -38,6 +39,43 @@ test('extruder slot 0xFEFF during job start is "no tray", not the external spool
   const a = new BambuAdapter('192.0.2.1', 'S', 'c', 'p', { autoConnect: false, fetchFiles: false });
   a.handleMessage(json(loadFrame('x2d', 'job-start-stale-layer')));
   assert.equal((await a.getSnapshot()).activeMqttSlot, 255);
+});
+
+test('dual nozzle: which external spool, from the extruder snow (X2D measurements)', () => {
+  // left print: extruder id 1 active (state bits 4–7 = 1), snow 0xFE00 = unit 254
+  assert.equal(activeExternalExtruder({ extruder: { state: 33042, info: [{ id: 0, snow: 65535 }, { id: 1, snow: 65024 }] } }), 0);
+  // right print: extruder id 0 active, snow 0xFF00 = unit 255; the other holds 0xFEFF (no tray)
+  assert.equal(activeExternalExtruder({ extruder: { state: 2, info: [{ id: 0, snow: 65280 }, { id: 1, snow: 65279 }] } }), 1);
+  // AMS tray in the active extruder, or no tray at all
+  assert.equal(activeExternalExtruder({ extruder: { state: 2, info: [{ id: 0, snow: 3 }, { id: 1, snow: 65279 }] } }), undefined);
+  assert.equal(activeExternalExtruder({ extruder: { state: 2, info: [{ id: 0, snow: 65535 }, { id: 1, snow: 65279 }] } }), undefined);
+  // single nozzle (X1C: external spool is unit 255 there) → never an extruder
+  assert.equal(activeExternalExtruder({ extruder: { state: 1, info: [{ id: 0, snow: 255 << 8 }] } }), undefined);
+  assert.equal(slotLabel(254, 0), 'Externe Spule links');
+  assert.equal(slotLabel(254, 1), 'Externe Spule rechts');
+  assert.equal(slotLabel(254), 'Externe Spule');
+});
+
+test('dual nozzle: mapping names the external spool; 65535 is an unused project filament', () => {
+  const dual = { activeSlot: null, amsSlots: [], dualNozzle: true };
+  const pick = (r: ReturnType<typeof resolveMaterials>) => r.lines.map(l => [l.filamentIndex, l.source, l.extruder]);
+  // X2D right print: project with three filaments, only the third printed (mapping from the frame)
+  assert.deepEqual(pick(resolveMaterials([{ filamentIndex: 3, grams: 12 }], { ...dual, mapping: [65535, 65535, 65280] })), [[254, 'ams', 1]]);
+  // X2D left print
+  assert.deepEqual(pick(resolveMaterials([{ filamentIndex: 1, grams: 12 }], { ...dual, mapping: [65024] })), [[254, 'ams', 0]]);
+  // unused project filaments (65535, 0 g) are not booked to an external spool; with grams they stay unresolved
+  assert.deepEqual(pick(resolveMaterials(
+    [{ filamentIndex: 1, grams: 0 }, { filamentIndex: 2, grams: 0 }, { filamentIndex: 3, grams: 12 }], { ...dual, mapping: [65535, 65535, 65280] })), [[254, 'ams', 1]]);
+  assert.deepEqual(pick(resolveMaterials(
+    [{ filamentIndex: 1, grams: 3, slicerOrder: 0 }, { filamentIndex: 2, grams: 12 }], { ...dual, mapping: [65535, 65024] })), [[0, 'slicer_order', undefined], [254, 'ams', 0]]);
+  // single nozzle: 65535 is the external spool and carries no extruder
+  assert.deepEqual(pick(resolveMaterials([{ filamentIndex: 1, grams: 12 }], { mapping: [65535], activeSlot: null, amsSlots: [] })), [[254, 'ams', undefined]]);
+  // single filament without mapping: the active external spool, left/right from the session
+  assert.deepEqual(pick(resolveMaterials([{ filamentIndex: 1, grams: 12 }], { ...dual, mapping: [], activeSlot: 254, activeExtruder: 1 })), [[254, 'ams', 1]]);
+  assert.deepEqual(pick(resolveMaterials([{ filamentIndex: 1, grams: 12 }], { mapping: [], activeSlot: 254, amsSlots: [] })), [[254, 'ams', undefined]]);
+  // on the wire: SlotRef.extruder only when known
+  const lines = slicerLines([{ filamentIndex: 1, grams: 12 }, { filamentIndex: 2, grams: 5 }], { ...dual, mapping: [65280, 2] }, null);
+  assert.deepEqual(lines.map(l => l.slotRef), [{ source: 'ams', value: 254, extruder: 1 }, { source: 'ams', value: 2 }]);
 });
 
 test('mapping covers only some filaments: the others are not claimed as AMS', () => {

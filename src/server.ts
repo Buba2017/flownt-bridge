@@ -123,7 +123,7 @@ interface Tr {
   roleLabel: string; roleLabelD: string; roleBoth: string; roleBothD: string;
   changeRole: string; labelTitle: string; labelPrinterLbl: string;
   labelNone: string; labelTest: string; labelReady: string; refresh: string;
-  extSpool: string; extSpoolActive: string;
+  extSpool: string; extSpoolLeft: string; extSpoolRight: string; extSpoolActive: string;
   originsTitle: string; originsHint: string; originsPattern: string; originsPlaceholder: string;
   originsInvalid: string; saveBtn: string; diagnosticsDownload: string;
   outboxTitle: string; outboxPending: string; outboxAwaiting: string; outboxRejected: string;
@@ -197,6 +197,8 @@ const T: Record<BridgeLang, Tr> = {
     labelReady: 'Bereit für Etikettendruck aus Flownt.',
     refresh: 'Aktualisieren',
     extSpool: 'Externe Spule',
+    extSpoolLeft: 'Externe Spule links',
+    extSpoolRight: 'Externe Spule rechts',
     extSpoolActive: 'Aktiv — Filamentverbrauch wird der externen Spule zugeordnet.',
     originsTitle: 'Weitere Flownt-Adressen',
     originsHint: 'flownt.app ist immer erlaubt. Nutzt du eine eigene Flownt-Instanz im Browser (z. B. https://flownt.example.com), trage ihre Adresse hier ein — eine pro Zeile. Andere Webseiten können die Bridge nicht ansprechen.',
@@ -279,6 +281,8 @@ const T: Record<BridgeLang, Tr> = {
     labelReady: 'Ready for label printing from Flownt.',
     refresh: 'Refresh',
     extSpool: 'External spool',
+    extSpoolLeft: 'External spool left',
+    extSpoolRight: 'External spool right',
     extSpoolActive: 'Active — filament usage will be booked to the external spool.',
     originsTitle: 'Additional Flownt addresses',
     originsHint: 'flownt.app is always allowed. If you use your own Flownt instance in the browser (e.g. https://flownt.example.com), enter its address here — one per line. Other websites cannot talk to the bridge.',
@@ -700,8 +704,9 @@ function statusPage(outbox: Outbox, redriven?: number): string {
     // Aktive externe Spule (254) sichtbar machen — der Verbrauch des laufenden/nächsten
     // Drucks würde der externen Spule zugeordnet, nicht einem AMS-Slot.
     if (snap?.activeMqttSlot === 254) {
+      const extLabel = snap.activeExternalExtruder === 0 ? t.extSpoolLeft : snap.activeExternalExtruder === 1 ? t.extSpoolRight : t.extSpool;
       amsHtml += `<div class="stat-box" style="margin-bottom:0.75rem;">
-        <div class="section-label">${t.extSpool}</div>
+        <div class="section-label">${extLabel}</div>
         <div style="display:flex;align-items:center;gap:0.5rem;">
           <div style="width:16px;height:16px;border-radius:50%;background:#888;box-shadow:0 0 0 2px #ff7a2f;border:1.5px solid rgba(128,128,128,0.5);"></div>
           <span style="font-size:0.78rem;">${t.extSpoolActive}</span>

@@ -3,6 +3,7 @@ import { Adapter, AdapterFault, AmsHumidityUnit, AmsSlot, AmsUnitInfo, FilamentW
 import { extractPlatePreview, parseFileBuffer, parseSlicePrediction } from './bambu-file-parser.js';
 import { DirEntry, FtpsError, FtpsOptions, FtpsSession, ftpsPausedUntil, withFtps } from './ftps.js';
 import { addEvent } from '../events.js';
+import { EXTERNAL_SLOT, externalSpoolExtruder } from '../job-materials.js';
 import { isActiveGcodeState, isNewJob, isSystemJob, isTelemetry, jobIdentity, mergePrintState, nonZeroId, PrintState, toInt } from './bambu-state.js';
 
 interface BambuAmsTray {
@@ -192,6 +193,27 @@ export function activeTrayFromExtruder(dev: BambuPrint['device']): number | unde
   return unit * 4 + slot;
 }
 
+/** Two extruders (H2D, H2C, X2D): device.extruder.info lists both. */
+export function isDualNozzle(dev: BambuPrint['device']): boolean {
+  const info = dev?.extruder?.info;
+  return Array.isArray(info) && info.length > 1;
+}
+
+/**
+ * Which external spool the active extruder of a dual-nozzle printer prints from (contract
+ * 5 `ams_active_extruder`): the unit of its `snow` (254 = left, 255 = right, see
+ * externalSpoolExtruder). Undefined on single-nozzle printers and while the active
+ * extruder holds no tray (0xFEFF / 0xFFFF) or an AMS tray. Measured on an X2D (Issue #2):
+ * left print → extruder id 1 active, snow 0xFE00; right print → id 0, snow 0xFF00.
+ */
+export function activeExternalExtruder(dev: BambuPrint['device']): 0 | 1 | undefined {
+  if (!isDualNozzle(dev) || typeof dev?.extruder?.state !== 'number') return undefined;
+  const active = (dev.extruder.state >> 4) & 0xF;
+  const snow = dev.extruder.info!.find(e => e.id === active)?.snow;
+  if (typeof snow !== 'number' || snow < 0 || snow >= 65535 || (snow & 0xFF) === 0xFF) return undefined;
+  return externalSpoolExtruder((snow >> 8) & 0xFF);
+}
+
 /**
  * Active tray of the merged state. `ams.tray_now` is the printer's own global tray
  * number and the value every frame can carry; the `device.extruder` block is only part
@@ -206,9 +228,7 @@ export function activeTrayFromExtruder(dev: BambuPrint['device']): number | unde
  */
 export function activeTray(st: BambuPrint): number | undefined {
   const trayNow = toInt(st.ams?.tray_now);
-  const info = st.device?.extruder?.info;
-  const dualNozzle = Array.isArray(info) && info.length > 1;
-  if (!dualNozzle) return trayNow ?? activeTrayFromExtruder(st.device);
+  if (!isDualNozzle(st.device)) return trayNow ?? activeTrayFromExtruder(st.device);
   const fromExtruder = activeTrayFromExtruder(st.device);
   if ((fromExtruder == null || fromExtruder === 255) && trayNow != null && trayNow >= 128 && trayNow <= 254) return trayNow;
   return fromExtruder ?? trayNow;
@@ -739,6 +759,8 @@ export class BambuAdapter implements Adapter {
       etaSec: num(st.mc_remaining_time) != null ? num(st.mc_remaining_time)! * 60 : undefined,
       amsSlots: ams?.ams ? parseAmsSlots(ams) : undefined,
       activeMqttSlot: activeTray(st),
+      activeExternalExtruder: activeTray(st) === EXTERNAL_SLOT ? activeExternalExtruder(st.device) : undefined,
+      dualNozzle: st.device?.extruder?.info ? isDualNozzle(st.device) : undefined,
       jobState: gcodeState !== undefined ? mapJobState(gcodeState) : prev.jobState,
       hms: Array.isArray(st.hms) ? parseHms(st.hms) : undefined,
       printError: typeof st.print_error === 'number' ? formatPrintError(st.print_error) : undefined,

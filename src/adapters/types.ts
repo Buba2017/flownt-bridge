@@ -47,6 +47,11 @@ export interface PrinterSnapshot {
   etaSec?: number;
   amsSlots?: AmsSlot[];
   activeMqttSlot?: number;
+  /** Dual-nozzle printers: which external spool `activeMqttSlot` 254 is — 0 = left (Bambu
+   *  unit 254), 1 = right (unit 255). Unset otherwise (contract 5, `ams_active_extruder`). */
+  activeExternalExtruder?: 0 | 1;
+  /** The printer has two extruders (Bambu device.extruder.info lists two). */
+  dualNozzle?: boolean;
   amsHumidity?: AmsHumidityUnit[];
   amsUnits?: AmsUnitInfo[];
   filamentMapping?: number[];     // Bambu print.mapping: Slicer-Filament-id (1-basiert) → physischer Tray-Code; 65535 = ungenutzt/extern
