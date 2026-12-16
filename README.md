@@ -569,7 +569,10 @@ Oberfläche, unter `GET /api/version` und `GET /healthz` und wird an Flownt geme
 Release: Version erhöhen, committen und ein passendes Tag pushen
 (`git tag v<x.y.z> && git push --tags`). Die GitHub-Action `release.yml` führt die Tests aus,
 baut die Binaries, schreibt `SHA256SUMS` und hängt alles an das GitHub-Release. Sie läuft auf
-einem Apple-Silicon-Runner (`macos-15`), damit pkg die macOS-Binaries ad hoc signieren kann.
+einem Apple-Silicon-Runner (`macos-15`), damit pkg die macOS-Binaries ad hoc signieren kann, und
+lädt vorab die Node-18-Basis-Binaries in den pkg-Cache, weil pkg-fetch 3.6 sie nicht mehr selbst
+anbietet (lokal gilt dasselbe: fehlen sie in `~/.pkg-cache/v3.6/`, versucht pkg Node aus dem
+Quellcode zu bauen).
 Vor einem Release lässt sich derselbe Build ohne Veröffentlichung prüfen: in GitHub unter
 **Actions → Release → Run workflow** (oder `gh workflow run release.yml --ref main`); das Ergebnis
 liegt dann drei Tage als Workflow-Artefakt `flownt-bridge-dry-run` vor. `ci.yml` prüft Typen, Tests

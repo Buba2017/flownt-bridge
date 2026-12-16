@@ -42,6 +42,29 @@ jobs:
         run: npx tsc --noEmit
       - name: Tests
         run: npm test
+      - name: Seed Node 18 base binaries for pkg
+        # @yao-pkg/pkg-fetch 3.6 no longer publishes Node 18 base binaries under its own
+        # release tag; a cache miss makes it compile Node from source, which fails with
+        # current Xcode. The v3.5 release still has them, and pkg-fetch verifies every
+        # cached file against its expected-shas.json before use.
+        run: |
+          set -euo pipefail
+          fetch_ver="$(node -p "require('@yao-pkg/pkg-fetch/package.json').version")"
+          tag="v${fetch_ver%.*}"
+          shas="$(node -p "require.resolve('@yao-pkg/pkg-fetch/lib-es5/expected-shas.json')")"
+          node_ver="$(node -p "Object.keys(require('$shas')).filter(k => /^node-v18\./.test(k)).map(k => k.split('-')[1]).sort().pop()")"
+          cache="$HOME/.pkg-cache/$tag"
+          mkdir -p "$cache"
+          for t in macos-arm64 macos-x64 win-x64 linux-arm64 linux-x64; do
+            name="node-$node_ver-$t"
+            out="$cache/fetched-$node_ver-$t"
+            curl -fsSL --retry 3 -o "$out" "https://github.com/yao-pkg/pkg-fetch/releases/download/v3.5/$name"
+            chmod +x "$out"
+            want="$(node -p "require('$shas')['$name']")"
+            have="$(shasum -a 256 "$out" | cut -d' ' -f1)"
+            [ "$want" = "$have" ] || { echo "::error::checksum mismatch for $name"; exit 1; }
+            echo "seeded $name"
+          done
       - name: Build binaries
         run: npm run package
       - name: Checksums
