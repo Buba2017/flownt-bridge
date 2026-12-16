@@ -3,10 +3,15 @@ name: Release
 # Push a tag "vX.Y.Z" (matching package.json "version") to build the standalone
 # binaries, write SHA256SUMS and attach both to the GitHub release of that tag.
 # install.sh / install.ps1 verify the downloaded binary against SHA256SUMS.
+#
+# "Run workflow" (workflow_dispatch) is a dry run: it builds and checksums exactly
+# like a release, uploads the result as a workflow artifact and publishes nothing.
+# Use it after runner or toolchain changes before cutting the next tag.
 
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -14,7 +19,9 @@ permissions:
 jobs:
   release:
     # Apple Silicon runner, like manual releases: pkg can ad-hoc sign the macOS binaries.
-    runs-on: macos-14
+    # GitHub retired the macos-14 image in late 2026 ("configuration … is not supported");
+    # pin the version instead of macos-latest so the toolchain does not move under us.
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -22,6 +29,7 @@ jobs:
           node-version: 20
           cache: npm
       - name: Tag matches package.json version
+        if: github.event_name == 'push'
         run: |
           expected="v$(node -p "require('./package.json').version")"
           if [ "$GITHUB_REF_NAME" != "$expected" ]; then
@@ -43,7 +51,21 @@ jobs:
           for f in $assets; do test -s "$f" || { echo "::error::missing $f"; exit 1; }; done
           shasum -a 256 $assets > SHA256SUMS
           cat SHA256SUMS
+      - name: Upload dry-run artifact
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: flownt-bridge-dry-run
+          path: |
+            dist/flownt-bridge-macos-arm64
+            dist/flownt-bridge-macos-x64
+            dist/flownt-bridge-win-x64.exe
+            dist/flownt-bridge-linux-arm64
+            dist/flownt-bridge-linux-x64
+            dist/SHA256SUMS
+          retention-days: 3
       - name: Publish release assets
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
